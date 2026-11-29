@@ -27,6 +27,7 @@ Option Explicit
 #End If
 
 Public Const NTJOBSAPP_VER As String = "2024102412" ' YYYYMMDDHH (statico)
+Private Const NTJ_MAX_STEPS As Long = 100000 ' salvaguardia runtime anti loop infinito
 
 '--- Stato istanza ---
 Private pJobIni As String
@@ -139,32 +140,44 @@ Public Function Expand(ByVal sText As String, ByVal dictConfig As Object) As Str
         Dim ch As String: ch = Mid(sText, i, 1)
         If ch = "$" Then
             Dim rest As String: rest = Mid(sText, i + 1)
-            If Left(rest, 4) = "SYS." Or Left(rest, 4) = "ENV." Then
-                Dim pre As String: pre = Left(rest, 4)
-                Dim j As Long: j = 5
-                Dim nm As String: nm = ""
-                Do While j <= Len(rest) And IsAlphaNum(Mid(rest, j, 1))
-                    nm = nm & Mid(rest, j, 1): j = j + 1
-                Loop
-                If pre = "ENV." Then
-                    out = out & Environ(nm)
+            If Left(rest, 1) = "{" Then
+                Dim body As String: body = Mid(rest, 2)
+                If Left(body, 4) = "SYS." Or Left(body, 4) = "ENV." Then
+                    Dim pre As String: pre = Left(body, 4)
+                    Dim j As Long: j = 5
+                    Dim nm As String: nm = ""
+                    Do While j <= Len(body) And IsAlphaNum(Mid(body, j, 1))
+                        nm = nm & Mid(body, j, 1): j = j + 1
+                    Loop
+                    If nm <> "" And j <= Len(body) And Mid(body, j, 1) = "}" Then
+                        If pre = "ENV." Then
+                            out = out & Environ(nm)
+                        Else
+                            out = out & SysVar(nm)
+                        End If
+                        i = i + 7 + Len(nm)
+                    Else
+                        out = out & ch: i = i + 1
+                    End If
                 Else
-                    out = out & SysVar(nm)
+                    Dim k As Long: k = 1
+                    Dim nm2 As String: nm2 = ""
+                    Do While k <= Len(body) And IsAlphaNum(Mid(body, k, 1))
+                        nm2 = nm2 & Mid(body, k, 1): k = k + 1
+                    Loop
+                    If nm2 <> "" And k <= Len(body) And Mid(body, k, 1) = "}" Then
+                        If Not dictConfig Is Nothing And dictConfig.Exists(nm2) Then
+                            out = out & CStr(dictConfig(nm2))
+                        Else
+                            out = out & "${" & nm2 & "}"
+                        End If
+                        i = i + 3 + Len(nm2)
+                    Else
+                        out = out & ch: i = i + 1
+                    End If
                 End If
-                i = i + 4 + Len(nm)
             Else
-                Dim k As Long: k = 1
-                Dim nm2 As String: nm2 = ""
-                Do While k <= Len(rest) And IsAlphaNum(Mid(rest, k, 1))
-                    nm2 = nm2 & Mid(rest, k, 1): k = k + 1
-                Loop
-                If nm2 = "" Then
-                    out = out & "$": i = i + 1
-                ElseIf Not dictConfig Is Nothing And dictConfig.Exists(nm2) Then
-                    out = out & CStr(dictConfig(nm2)): i = i + 1 + Len(nm2)
-                Else
-                    out = out & "$" & nm2: i = i + 1 + Len(nm2)
-                End If
+                out = out & ch: i = i + 1
             End If
         Else
             out = out & ch: i = i + 1
@@ -350,6 +363,20 @@ Public Function Start(ByVal sIniParam As String) As String
     Next s
     Debug.Print "Letto " & pJobIni
 
+    ' Merge NTJ.INCLUDE.XX da CONFIG (accoda sezioni prima di controlli/espansioni)
+    sResult = MergeIncludes()
+    If sResult <> "" Then
+        Debug.Print "Eseguita ntjobsapp." & sProc & ": " & sResult
+        Start = sResult: Exit Function
+    End If
+
+    ' Risoluzione NTJ.VAR.READ (iniezione variabili in CONFIG prima dell'espansione)
+    sResult = ResolveVarRead()
+    If sResult <> "" Then
+        Debug.Print "Eseguita ntjobsapp." & sProc & ": " & sResult
+        Start = sResult: Exit Function
+    End If
+
     ' Chiavi riservate
     For Each s In pDictJobs.Keys
         Dim d2 As Object: Set d2 = pDictJobs(s)
@@ -366,6 +393,13 @@ Public Function Start(ByVal sIniParam As String) As String
 
     If Not pDictJobs.Exists("CONFIG") Then
         sResult = ErrorProc("Sezione CONFIG non trovata in file " & pJobIni, sProc)
+        Debug.Print "Eseguita ntjobsapp." & sProc & ": " & sResult
+        Start = sResult: Exit Function
+    End If
+
+    ' Validazione strutturale NTJ.* (FOR/NEXT, CASE, GOTO statici)
+    sResult = ValidateNtj()
+    If sResult <> "" Then
         Debug.Print "Eseguita ntjobsapp." & sProc & ": " & sResult
         Start = sResult: Exit Function
     End If
@@ -465,6 +499,222 @@ Public Function MakeIni(ByVal sCommand As String, ParamArray kv() As Variant) As
     MakeIni = ""
 End Function
 
+'--- Helper NTJ.* ---
+Private Function GetS(ByVal d As Object, ByVal sKey As String) As String
+    On Error GoTo No
+    If d.Exists(sKey) Then GetS = CStr(d(sKey)) Else GetS = ""
+    Exit Function
+No:
+    GetS = ""
+End Function
+
+'--- MergeIncludes: accoda sezioni dei file NTJ.INCLUDE.XX (Start, prima dei controlli) ---
+Private Function MergeIncludes() As String
+    Dim sProc As String: sProc = "_MergeIncludes"
+    On Error GoTo Eh
+    Dim cfg As Object: Set cfg = pDictJobs("CONFIG")
+    Dim inc() As String, n As Long, k As Variant
+    n = 0
+    For Each k In cfg.Keys
+        If Left(CStr(k), 12) = "NTJ.INCLUDE." Then
+            If n = 0 Then ReDim inc(0 To 0) Else ReDim Preserve inc(0 To n)
+            inc(n) = CStr(k): n = n + 1
+        End If
+    Next k
+    If n = 0 Then MergeIncludes = "": Exit Function
+    Dim i As Long, j As Long, t As String
+    For i = 0 To n - 2
+        For j = i + 1 To n - 1
+            If inc(j) < inc(i) Then t = inc(i): inc(i) = inc(j): inc(j) = t
+        Next j
+    Next i
+    Dim sBase As String: sBase = Left(pJobIni, InStrRev(pJobIni, "\") - 1)
+    If sBase = "" Then sBase = CurrentProject.Path
+    For i = 0 To n - 1
+        Dim sFile As String: sFile = Trim(CStr(cfg(inc(i))))
+        If sFile = "" Then MergeIncludes = ErrorProc("NTJ.INCLUDE senza file " & inc(i), sProc): Exit Function
+        If LCase(Right(sFile, 4)) <> ".ini" Then MergeIncludes = ErrorProc("NTJ.INCLUDE non .ini " & sFile, sProc): Exit Function
+        Dim sN As String: sN = NormalizePath(sFile)
+        Dim sPath As String
+        If Mid(sN, 2, 1) = ":" Or Left(sN, 2) = "\\" Then sPath = sN Else sPath = sBase & "\" & sN
+        If Dir(sPath) = "" Then MergeIncludes = ErrorProc("NTJ.INCLUDE file non esistente " & sPath, sProc): Exit Function
+        Dim dInc As Object
+        Dim rErr As String: rErr = ReadIniToDict(sPath, dInc)
+        If rErr <> "" Then MergeIncludes = ErrorProc(rErr, sProc): Exit Function
+        Dim dUp As Object: Set dUp = CreateObject("Scripting.Dictionary")
+        Dim sq As Variant, kq As Variant
+        For Each sq In dInc.Keys
+            Dim uq As Object: Set uq = CreateObject("Scripting.Dictionary")
+            For Each kq In dInc(sq).Keys
+                uq.Add UCase(CStr(kq)), CStr(dInc(sq)(kq))
+            Next kq
+            dUp.Add UCase(CStr(sq)), uq
+        Next sq
+        If dUp.Exists("CONFIG") Then
+            For Each kq In dUp("CONFIG").Keys
+                If Left(CStr(kq), 12) <> "NTJ.INCLUDE." Then
+                    If cfg.Exists(kq) Then MergeIncludes = ErrorProc("NTJ.INCLUDE ridefinisce CONFIG " & kq & " da " & sPath, sProc): Exit Function
+                    cfg.Add kq, CStr(dUp("CONFIG")(kq))
+                End If
+            Next kq
+        End If
+        For Each sq In dUp.Keys
+            If sq <> "CONFIG" Then
+                If pDictJobs.Exists(sq) Then MergeIncludes = ErrorProc("NTJ.INCLUDE sezione duplicata " & sq & " da " & sPath, sProc): Exit Function
+                pDictJobs.Add sq, dUp(sq)
+            End If
+        Next sq
+        Debug.Print "Incluso " & sPath
+    Next i
+    MergeIncludes = ""
+    Exit Function
+Eh:
+    MergeIncludes = ErrorProc(Err.Description, sProc)
+End Function
+
+'--- ResolveVarRead: inietta in CONFIG le variabili NTJ.VAR.READ (Start, prima dell'espansione) ---
+Private Function ResolveVarRead() As String
+    Dim sProc As String: sProc = "_ResolveVarRead"
+    On Error GoTo Eh
+    Dim sBase As String: sBase = Left(pJobIni, InStrRev(pJobIni, "\") - 1)
+    If sBase = "" Then sBase = CurrentProject.Path
+    Dim arr As Variant: arr = pDictJobs.Keys
+    Dim s As Variant
+    For Each s In arr
+        If s <> "CONFIG" Then
+            Dim dd As Object: Set dd = pDictJobs(s)
+            If dd.Exists("COMMAND") And UCase(CStr(dd("COMMAND"))) = "NTJ.VAR.READ" Then
+                Dim sVar As String: sVar = UCase(Trim(GetS(dd, "NTJ.VAR")))
+                Dim sFile As String: sFile = Trim(GetS(dd, "NTJ.VAR.READ"))
+                If sVar = "" Then ResolveVarRead = ErrorProc("NTJ.VAR mancante in " & s, sProc): Exit Function
+                If sFile = "" Then ResolveVarRead = ErrorProc("NTJ.VAR.READ senza file in " & s, sProc): Exit Function
+                If LCase(Right(sFile, 4)) <> ".ini" Then ResolveVarRead = ErrorProc("NTJ.VAR.READ non .ini " & sFile & " in " & s, sProc): Exit Function
+                Dim sN As String: sN = NormalizePath(sFile)
+                Dim sPath As String
+                If Mid(sN, 2, 1) = ":" Or Left(sN, 2) = "\\" Then sPath = sN Else sPath = sBase & "\" & sN
+                If Dir(sPath) = "" Then ResolveVarRead = ErrorProc("NTJ.VAR.READ file non esistente " & sPath & " in " & s, sProc): Exit Function
+                Dim dInc As Object
+                Dim rErr As String: rErr = ReadIniToDict(sPath, dInc)
+                If rErr <> "" Then ResolveVarRead = ErrorProc(rErr, sProc): Exit Function
+                Dim found As Boolean: found = False
+                Dim fs As Variant, fk As Variant
+                For Each fs In dInc.Keys
+                    If UCase(CStr(fs)) = "CONFIG" Then
+                        For Each fk In dInc(fs).Keys
+                            If UCase(CStr(fk)) = sVar Then
+                                Dim cc As Object: Set cc = pDictJobs("CONFIG")
+                                If cc.Exists(sVar) Then cc(sVar) = CStr(dInc(fs)(fk)) Else cc.Add sVar, CStr(dInc(fs)(fk))
+                                found = True
+                                Exit For
+                            End If
+                        Next fk
+                    End If
+                    If found Then Exit For
+                Next fs
+                If Not found Then ResolveVarRead = ErrorProc("NTJ.VAR.READ chiave " & sVar & " non trovata in " & sPath, sProc): Exit Function
+                Debug.Print "Letta variabile " & sVar & " da " & sPath
+            End If
+        End If
+    Next s
+    ResolveVarRead = ""
+    Exit Function
+Eh:
+    ResolveVarRead = ErrorProc(Err.Description, sProc)
+End Function
+
+'--- CheckNtjTarget: valida destinazione statica (messaggio puro o ""). Salta se "$". ---
+Private Function CheckNtjTarget(ByVal sTarget As String) As String
+    Dim t As String: t = Trim(sTarget)
+    If t = "" Then CheckNtjTarget = "NTJ.TARGET mancante o vuoto": Exit Function
+    If InStr(1, t, "$") > 0 Then CheckNtjTarget = "": Exit Function
+    If UCase(t) = "CONFIG" Or Not pDictJobs.Exists(UCase(t)) Then
+        CheckNtjTarget = "NTJ.TARGET non trovato: " & t
+    Else
+        CheckNtjTarget = ""
+    End If
+End Function
+
+'--- ValidateNtj: validazione strutturale comandi interni (Start). Ritorna errore o "". ---
+Private Function ValidateNtj() As String
+    Dim sProc As String: sProc = "_ValidateNtj"
+    On Error GoTo Eh
+    Dim order() As String, n As Long, s As Variant
+    n = 0
+    For Each s In pDictJobs.Keys
+        If s <> "CONFIG" Then
+            If n = 0 Then ReDim order(0 To 0) Else ReDim Preserve order(0 To n)
+            order(n) = CStr(s): n = n + 1
+        End If
+    Next s
+    Dim depth As Long: depth = 0
+    Dim i As Long
+    For i = 0 To n - 1
+        Dim dd As Object: Set dd = pDictJobs(order(i))
+        Dim cmd As String: cmd = ""
+        If dd.Exists("COMMAND") Then cmd = UCase(CStr(dd("COMMAND")))
+        If cmd = "NTJ.FOR" Then
+            If Trim(GetS(dd, "NTJ.VAR")) = "" Then ValidateNtj = ErrorProc("NTJ.VAR mancante in " & order(i), sProc): Exit Function
+            If Not dd.Exists("NTJ.VAR.VALUES") Then ValidateNtj = ErrorProc("NTJ.VAR.VALUES mancante in " & order(i), sProc): Exit Function
+            depth = depth + 1
+        ElseIf cmd = "NTJ.NEXT" Then
+            If depth = 0 Then ValidateNtj = ErrorProc("NTJ.NEXT senza FOR in " & order(i), sProc): Exit Function
+            depth = depth - 1
+        ElseIf cmd = "NTJ.GOTO" Then
+            Dim g As String: g = CheckNtjTarget(GetS(dd, "NTJ.TARGET"))
+            If g <> "" Then ValidateNtj = ErrorProc(g & " in " & order(i), sProc): Exit Function
+        ElseIf cmd = "NTJ.CASE" Then
+            If Not dd.Exists("NTJ.VALUE") Then ValidateNtj = ErrorProc("NTJ.VALUE mancante in " & order(i), sProc): Exit Function
+            Dim k2 As Variant
+            For Each k2 In dd.Keys
+                If Left(CStr(k2), 10) = "NTJ.VALUE." And CStr(k2) <> "NTJ.VALUE" Then
+                    If Not dd.Exists("NTJ.TARGET." & Mid(CStr(k2), 11)) Then ValidateNtj = ErrorProc("NTJ.CASE coppie incomplete in " & order(i), sProc): Exit Function
+                End If
+                If Left(CStr(k2), 11) = "NTJ.TARGET." And CStr(k2) <> "NTJ.TARGET.ELSE" Then
+                    If Not dd.Exists("NTJ.VALUE." & Mid(CStr(k2), 12)) Then ValidateNtj = ErrorProc("NTJ.CASE coppie incomplete in " & order(i), sProc): Exit Function
+                End If
+            Next k2
+            Dim sfx As Variant
+            For Each sfx In dd.Keys
+                If Left(CStr(sfx), 11) = "NTJ.TARGET." And CStr(sfx) <> "NTJ.TARGET.ELSE" Then
+                    Dim gt As String: gt = CheckNtjTarget(GetS(dd, CStr(sfx)))
+                    If gt <> "" Then ValidateNtj = ErrorProc(gt & " in " & order(i), sProc): Exit Function
+                End If
+            Next sfx
+            If Trim(GetS(dd, "NTJ.TARGET.ELSE")) <> "" Then
+                Dim ge As String: ge = CheckNtjTarget(GetS(dd, "NTJ.TARGET.ELSE"))
+                If ge <> "" Then ValidateNtj = ErrorProc(ge & " in " & order(i), sProc): Exit Function
+            End If
+        ElseIf cmd = "NTJ.EXIT" Or cmd = "NTJ.VAR.READ" Then
+        ElseIf Left(cmd, 4) = "NTJ." Then
+            ValidateNtj = ErrorProc("Comando interno sconosciuto " & cmd & " in " & order(i), sProc): Exit Function
+        End If
+    Next i
+    If depth <> 0 Then ValidateNtj = ErrorProc("NTJ.FOR senza NTJ.NEXT", sProc): Exit Function
+    ValidateNtj = ""
+    Exit Function
+Eh:
+    ValidateNtj = ErrorProc(Err.Description, sProc)
+End Function
+
+'--- RecordNtj: registra l'esito di un comando interno nella sua sezione ---
+Private Sub RecordNtj(ByVal sKey As String, ByVal sType As String, ByVal sValue As String)
+    If pDictJob.Exists("RETURN.TYPE") Then pDictJob("RETURN.TYPE") = sType Else pDictJob.Add "RETURN.TYPE", sType
+    If pDictJob.Exists("RETURN.VALUE") Then pDictJob("RETURN.VALUE") = sValue Else pDictJob.Add "RETURN.VALUE", sValue
+    AddTimestamp pDictJob
+    Set pDictJobs(sKey) = DictClone(pDictJob)
+End Sub
+
+'--- RebuildLoopVars: ricostruisce le variabili di ciclo attive dallo stack ---
+Private Function RebuildLoopVars(ByVal st As Collection) As Object
+    Dim d As Object: Set d = CreateObject("Scripting.Dictionary")
+    Dim fr As Variant
+    For Each fr In st
+        Dim vals As Variant: vals = fr("VALUES")
+        d(fr("VAR")) = vals(fr("IDX"))
+    Next fr
+    Set RebuildLoopVars = d
+End Function
+
 '--- JobReturn: registra l'esito del job corrente (dentro la callback di Run) ---
 Public Function JobReturn(ByVal sResult As String, Optional ByVal sValue As String = "", Optional ByVal dictFiles As Object = Nothing) As String
     Dim sProc As String: sProc = "Return"
@@ -495,27 +745,176 @@ Public Function JobReturn(ByVal sResult As String, Optional ByVal sValue As Stri
     JobReturn = out
 End Function
 
-'--- Run: esegue ogni sezione chiamando la callback (nome funzione pubblica) ---
+'--- Run: esegue le sezioni con program counter (salti/cicli NTJ.*) ---
 Public Function Run(ByVal sCallback As String) As String
     Dim sResult As String: sResult = ""
-    Dim s As Variant
+    Dim order() As String, n As Long, s As Variant
+    n = 0
     For Each s In pDictJobs.Keys
         If s <> "CONFIG" Then
-            Debug.Print "Esecuzione Command " & s
-            Set pDictJob = DictClone(pDictJobs(s))
-            If pDictJob.Exists("COMMAND") Then pCommand = CStr(pDictJob("COMMAND")) Else pCommand = ""
-            If pCommand = "" Then
-                sResult = "COMMAND non trovato in " & s
-                Log sResult, ""
-            Else
-                Log1 "Eseguo il comando: " & pCommand & ", Sezione: " & s & ", TS: " & Timestamp() & ", Risultato: " & sResult
-                sResult = CStr(Application.Run(sCallback, pDictJob))
-                Set pDictJobs(s) = DictClone(pDictJob)
-                Log1 "Eseguito il comando: " & pCommand & ", Sezione: " & s & ", TS: " & Timestamp() & ", Risultato: " & sResult
-            End If
-            If sResult <> "" And pErrExit Then Exit For
+            If n = 0 Then ReDim order(0 To 0) Else ReDim Preserve order(0 To n)
+            order(n) = CStr(s): n = n + 1
         End If
     Next s
+    Dim idx As Object: Set idx = CreateObject("Scripting.Dictionary")
+    Dim i As Long
+    For i = 0 To n - 1: idx.Add order(i), i: Next i
+    Dim st As Collection: Set st = New Collection
+    Dim loopVars As Object: Set loopVars = CreateObject("Scripting.Dictionary")
+    Dim pc As Long: pc = 0
+    Dim nSteps As Long: nSteps = 0
+    Dim sKey As String, sCmdU As String, lv As Variant
+    Do While pc >= 0 And pc < n
+        nSteps = nSteps + 1
+        If nSteps > NTJ_MAX_STEPS Then
+            sResult = ErrorProc("Limite iterazioni superato (possibile loop infinito)", "Run")
+            Log sResult, ""
+            Run = sResult: Exit Function
+        End If
+        sKey = order(pc)
+        Debug.Print "Esecuzione Command " & sKey
+        If loopVars.Count > 0 Then
+            Dim ctx As Object: Set ctx = DictClone(pDictJobs("CONFIG"))
+            For Each lv In loopVars.Keys: ctx(lv) = loopVars(lv): Next lv
+            Set pDictJob = ExpandDict(DictClone(pDictJobs(sKey)), ctx)
+        Else
+            Set pDictJob = DictClone(pDictJobs(sKey))
+        End If
+        If pDictJob.Exists("COMMAND") Then pCommand = CStr(pDictJob("COMMAND")) Else pCommand = ""
+        sCmdU = UCase(pCommand)
+
+        If sCmdU = "NTJ.EXIT" Then
+            RecordNtj sKey, "S", GetS(pDictJob, "PARAM.VALUE")
+            Log1 "Eseguito comando interno: NTJ.EXIT, Sezione: " & sKey & ", TS: " & Timestamp()
+            Set st = New Collection
+            Set loopVars = CreateObject("Scripting.Dictionary")
+            sResult = ""
+            Exit Do
+        ElseIf sCmdU = "NTJ.GOTO" Then
+            Dim sRawTgt As String: sRawTgt = Trim(GetS(pDictJob, "NTJ.TARGET"))
+            If sRawTgt = "" Or Not idx.Exists(UCase(sRawTgt)) Then
+                sResult = ErrorProc("NTJ.TARGET non trovato: " & sRawTgt, "Run")
+                RecordNtj sKey, "E", sResult
+                Log sResult, ""
+                Exit Do
+            End If
+            RecordNtj sKey, "S", UCase(sRawTgt)
+            Log1 "Eseguito comando interno: NTJ.GOTO " & UCase(sRawTgt) & ", Sezione: " & sKey & ", TS: " & Timestamp()
+            Set st = New Collection
+            Set loopVars = CreateObject("Scripting.Dictionary")
+            pc = idx(UCase(sRawTgt))
+        ElseIf sCmdU = "NTJ.FOR" Then
+            Dim sVar As String: sVar = UCase(Trim(GetS(pDictJob, "NTJ.VAR")))
+            Dim parts() As String: parts = Split(GetS(pDictJob, "NTJ.VAR.VALUES"), ",")
+            Dim vals() As String, nc As Long, pp As Long: nc = -1
+            For pp = LBound(parts) To UBound(parts)
+                If Trim(parts(pp)) <> "" Then
+                    nc = nc + 1
+                    If nc = 0 Then ReDim vals(0 To 0) Else ReDim Preserve vals(0 To nc)
+                    vals(nc) = Trim(parts(pp))
+                End If
+            Next pp
+            RecordNtj sKey, "S", sVar & " in " & (nc + 1) & " valori"
+            Log1 "Eseguito comando interno: NTJ.FOR " & sVar & ", Sezione: " & sKey & ", TS: " & Timestamp()
+            If nc < 0 Then
+                Dim depth2 As Long: depth2 = 0
+                Dim j2 As Long: j2 = pc + 1
+                Do While j2 < n
+                    Dim cj As String: cj = ""
+                    If pDictJobs(order(j2)).Exists("COMMAND") Then cj = UCase(CStr(pDictJobs(order(j2))("COMMAND")))
+                    If cj = "NTJ.FOR" Then
+                        depth2 = depth2 + 1
+                    ElseIf cj = "NTJ.NEXT" Then
+                        If depth2 = 0 Then Exit Do
+                        depth2 = depth2 - 1
+                    End If
+                    j2 = j2 + 1
+                Loop
+                pc = j2 + 1
+            Else
+                Dim fr As Object: Set fr = CreateObject("Scripting.Dictionary")
+                fr.Add "VAR", sVar: fr.Add "VALUES", vals
+                fr.Add "IDX", CLng(0): fr.Add "FOR_PC", pc
+                st.Add fr
+                Set loopVars = RebuildLoopVars(st)
+                pc = pc + 1
+            End If
+        ElseIf sCmdU = "NTJ.NEXT" Then
+            If st.Count = 0 Then
+                sResult = ErrorProc("NTJ.NEXT senza FOR", "Run")
+                RecordNtj sKey, "E", sResult
+                Log sResult, ""
+                Exit Do
+            End If
+            Dim frN As Object: Set frN = st(st.Count)
+            frN("IDX") = CLng(frN("IDX")) + 1
+            Dim vN As Variant: vN = frN("VALUES")
+            RecordNtj sKey, "S", "Ciclo " & CStr(frN("VAR")) & ": " & frN("IDX") & "/" & (UBound(vN) + 1)
+            Log1 "Eseguito comando interno: NTJ.NEXT, Sezione: " & sKey & ", TS: " & Timestamp()
+            If CLng(frN("IDX")) <= UBound(vN) Then
+                Set loopVars = RebuildLoopVars(st)
+                pc = CLng(frN("FOR_PC")) + 1
+            Else
+                st.Remove st.Count
+                Set loopVars = RebuildLoopVars(st)
+                pc = pc + 1
+            End If
+        ElseIf sCmdU = "NTJ.CASE" Then
+            Dim sDisc As String: sDisc = GetS(pDictJob, "NTJ.VALUE")
+            Dim sDest As String: sDest = ""
+            Dim kk2 As Variant
+            For Each kk2 In pDictJob.Keys
+                If Left(CStr(kk2), 10) = "NTJ.VALUE." And CStr(kk2) <> "NTJ.VALUE" Then
+                    If CStr(pDictJob(kk2)) = sDisc Then
+                        sDest = Trim(GetS(pDictJob, "NTJ.TARGET." & Mid(CStr(kk2), 11)))
+                        Exit For
+                    End If
+                End If
+            Next kk2
+            If sDest = "" Then sDest = Trim(GetS(pDictJob, "NTJ.TARGET.ELSE"))
+            If sDest <> "" Then
+                If Not idx.Exists(UCase(sDest)) Then
+                    sResult = ErrorProc("NTJ.TARGET non trovato: " & sDest, "Run")
+                    RecordNtj sKey, "E", sResult
+                    Log sResult, ""
+                    Exit Do
+                End If
+                RecordNtj sKey, "S", "-> " & UCase(sDest)
+                Log1 "Eseguito comando interno: NTJ.CASE -> " & UCase(sDest) & ", Sezione: " & sKey & ", TS: " & Timestamp()
+                Set st = New Collection
+                Set loopVars = CreateObject("Scripting.Dictionary")
+                pc = idx(UCase(sDest))
+            Else
+                RecordNtj sKey, "S", "(next)"
+                Log1 "Eseguito comando interno: NTJ.CASE (next), Sezione: " & sKey & ", TS: " & Timestamp()
+                pc = pc + 1
+            End If
+        ElseIf sCmdU = "NTJ.VAR.READ" Then
+            RecordNtj sKey, "S", GetS(pDictJob, "NTJ.VAR.READ")
+            Log1 "Eseguito comando interno: NTJ.VAR.READ, Sezione: " & sKey & ", TS: " & Timestamp()
+            pc = pc + 1
+        ElseIf Left(sCmdU, 4) = "NTJ." Then
+            sResult = ErrorProc("Comando interno sconosciuto: " & pCommand, "Run")
+            RecordNtj sKey, "E", sResult
+            Log sResult, ""
+            Exit Do
+        ElseIf pCommand = "" Then
+            sResult = "COMMAND non trovato in " & sKey
+            Log sResult, ""
+            pc = pc + 1
+        Else
+            Log1 "Eseguo il comando: " & pCommand & ", Sezione: " & sKey & ", TS: " & Timestamp() & ", Risultato: " & sResult
+            sResult = CStr(Application.Run(sCallback, pDictJob))
+            Dim stored As Object: Set stored = pDictJobs(sKey)
+            Dim nk As Variant
+            For Each nk In pDictJob.Keys
+                If Not stored.Exists(nk) Then stored.Add nk, pDictJob(nk)
+            Next nk
+            Log1 "Eseguito il comando: " & pCommand & ", Sezione: " & sKey & ", TS: " & Timestamp() & ", Risultato: " & sResult
+            If sResult <> "" And pErrExit Then Exit Do
+            pc = pc + 1
+        End If
+    Loop
     Run = sResult
 End Function
 

@@ -3,7 +3,8 @@ Attribute VB_Name = "test_acJobsApp"
 ' test_acJobsApp.bas - Esempio d'uso della classe acJobsApp (MS Access)
 ' Importare in Access: acJobsApp.cls (classe) + questo modulo standard.
 ' Usa il file condiviso test_acJobsApp.ini nella stessa cartella del progetto
-' (NON lo crea, NON lo cancella): Start -> Run -> End, poi pulisce .end e .log.
+' (NON lo crea, NON lo cancella): Start -> Run -> End, verifica gli esiti
+' NTJ.* nel .end, poi pulisce .end e .log.
 ' Esecuzione: aprire la finestra Immediata (CTRL+G) e lanciare Test_Lifecycle.
 ' Niente riferimenti richiesti (late binding).
 '==============================================================================
@@ -57,7 +58,42 @@ Public Function TestCb_Job(ByVal dJob As Object) As String
     End If
 End Function
 
-'--- Ciclo di vita: usa test_acJobsApp.ini, Start -> Run -> End ---
+Private Function GetOpt(ByVal rd As Object, ByVal sSect As String, ByVal sKey As String) As String
+    On Error GoTo No
+    GetOpt = CStr(rd(sSect)(sKey))
+    Exit Function
+No:
+    GetOpt = ""
+End Function
+
+Private Function HasOpt(ByVal rd As Object, ByVal sSect As String, ByVal sKey As String) As Boolean
+    On Error GoTo No
+    HasOpt = rd(sSect).Exists(sKey)
+    Exit Function
+No:
+    HasOpt = False
+End Function
+
+'--- Verifica gli esiti NTJ.* riletti dal .end. Ritorna n. fallimenti. ---
+Private Function VerifyNtj(ByVal rd As Object, ByVal nExit As Long) As Long
+    Dim nFail As Long: nFail = 0
+    Check nFail, "exit code 0", CStr(nExit) = "0"
+    Check nFail, "JOB_HIT eseguito S", GetOpt(rd, "JOB_HIT", "RETURN.TYPE") = "S"
+    Check nFail, "JOB_END messaggio EXIT", GetOpt(rd, "JOB_END", "RETURN.VALUE") = "fine-test-ntj"
+    Check nFail, "JOB_ECHO ciclo S", GetOpt(rd, "JOB_ECHO", "RETURN.TYPE") = "S"
+    Check nFail, "JOB_LOOP ciclo S", GetOpt(rd, "JOB_LOOP", "RETURN.TYPE") = "S"
+    Check nFail, "JOB_CASE salto S", GetOpt(rd, "JOB_CASE", "RETURN.TYPE") = "S"
+    Check nFail, "JOB_SKIP saltato", Not HasOpt(rd, "JOB_SKIP", "RETURN.TYPE")
+    Check nFail, "JOB_NEVER saltato", Not HasOpt(rd, "JOB_NEVER", "RETURN.TYPE")
+    VerifyNtj = nFail
+End Function
+
+Private Sub Check(ByRef nFail As Long, ByVal sName As String, ByVal bOk As Boolean)
+    Debug.Print "CHECK " & sName & ": " & IIf(bOk, "PASS", "FAIL")
+    If Not bOk Then nFail = nFail + 1
+End Sub
+
+'--- Ciclo di vita: usa test_acJobsApp.ini, Start -> Run -> End + verifiche ---
 Public Sub Test_Lifecycle()
     mWorkDir = CurrentProject.Path
     Dim sIni As String: sIni = mWorkDir & "\test_acJobsApp.ini"
@@ -76,14 +112,15 @@ Public Sub Test_Lifecycle()
     End If
     Debug.Print "Exit code: " & nExit ' 0 atteso
 
-    ' Rileggi il .end e mostra gli esiti
+    ' Verifica esiti NTJ.* prima della pulizia
     Dim sEnd As String: sEnd = mWorkDir & "\test_acJobsApp.end"
     Dim rd As Object
+    Dim nFail As Long: nFail = 99
     Dim rErr As String: rErr = mApp.ReadIniToDict(sEnd, rd)
     If rErr = "" Then
-        Debug.Print "END CONFIG RETURN.TYPE = " & CStr(rd("CONFIG")("RETURN.TYPE"))
-        Debug.Print "END JOB1 RETURN.TYPE   = " & CStr(rd("JOB1")("RETURN.TYPE"))
-        Debug.Print "END JOB2 RETURN.TYPE   = " & CStr(rd("JOB2")("RETURN.TYPE"))
+        nFail = VerifyNtj(rd, nExit)
+    Else
+        Debug.Print "CHECK file .end illeggibile -> FAIL"
     End If
 
     ' Pulizia dei soli artefatti generati (l'ini condiviso resta)
@@ -92,7 +129,7 @@ Public Sub Test_Lifecycle()
     Kill mWorkDir & "\test_acJobsApp.log"
     On Error GoTo 0
     Set mApp = Nothing
-    Debug.Print "Test completato."
+    If nFail = 0 Then Debug.Print "Test completato." Else Debug.Print "Test completato con verifiche FALLITE."
 End Sub
 
 '--- Prova veloce delle sole funzioni di supporto ---

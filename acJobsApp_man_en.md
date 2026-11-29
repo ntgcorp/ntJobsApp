@@ -51,12 +51,12 @@ BASE_DIR=C:\data
 
 [JOB1]
 COMMAND=PRINT
-FILE.IN=$BASE_DIR\input.csv
+FILE.IN=${BASE_DIR}\input.csv
 PARAM.GREETING=Hello
 
 [JOB2]
 COMMAND=PROCESS
-FILE.IN=$BASE_DIR\input.csv
+FILE.IN=${BASE_DIR}\input.csv
 FILE.OUT.result=output.csv
 PARAM.OPTION=fast
 ```
@@ -69,7 +69,7 @@ PARAM.OPTION=fast
 | `NAME` | Application name (mandatory, non-empty) |
 | `EXIT` | `TRUE` = stop at the first failing job; any other value = continue with the remaining jobs |
 | `LOG` | Log file name. If missing, `<program_name>.log` |
-| other keys | Freely definable `$NAME` variables (see §4) |
+| other keys | Freely definable `${NAME}` variables (see §4) |
 
 ### 3.2 Job sections (`[JOB1]`, `[INVOICES]`, … — free names)
 
@@ -84,25 +84,25 @@ PARAM.OPTION=fast
 
 Notes: sections and keys are converted to **UPPERCASE** when read; values are left intact. The `NTJ_USER` and `NTJ_USERG` (comma-separated) environment variables are available as `jData.sUser` / `jData.asUsg`.
 
-## 4. `$NAME` variables (expansion)
+## 4. `${NAME}` variables (expansion)
 
-Define a variable in `[CONFIG]` and use it with `$NAME` in any job:
+Define a variable in `[CONFIG]` and use it with `${NAME}` in any job:
 
 ```ini
 [CONFIG]
 BASE_DIR=C:\data
-COMMON_FILE=$BASE_DIR\common.csv
+COMMON_FILE=${BASE_DIR}\common.csv
 ```
 
-- `$BASE_DIR` → value of the `BASE_DIR` key in `[CONFIG]` (case-insensitive: `$base_dir` = `$BASE_DIR`).
-- If the variable does **not** exist in `[CONFIG]`, it is left as-is (`$UNKNOWN` is no error, but as a `FILE.*` it will fail the "file not present" check).
-- `[CONFIG]` variables may reference each other up to **2 levels** (e.g. `A=$B`, `B=$C` resolves).
-- References to keys of the **same job section** are not expanded: only `[CONFIG]` feeds `$NAME`. Job sections get a single expansion pass.
+- `${BASE_DIR}` → value of the `BASE_DIR` key in `[CONFIG]` (case-insensitive: `${base_dir}` = `${BASE_DIR}`).
+- If the variable does **not** exist in `[CONFIG]`, it is left as-is (`${UNKNOWN}` is no error, but as a `FILE.*` it will fail the "file not present" check).
+- `[CONFIG]` variables may reference each other up to **2 levels** (e.g. `A=${B}`, `B=${C}` resolves).
+- References to keys of the **same job section** are not expanded: only `[CONFIG]` feeds `${NAME}`. Job sections get a single expansion pass.
 
 Special variables:
 
-- `$ENV.NAME` → environment variable `NAME` (empty string if missing). E.g. `$ENV.HOME`.
-- `$SYS.NAME` → `OS` (WINDOWS/LINUX), `OS2`, `USER`, `COMPUTER`, `CD` (current folder), `TEMP`, `YYYYMMDD`, `NOW`. Unknown name → `NOTFOUND`.
+- `${ENV.NAME}` → environment variable `NAME` (empty string if missing). E.g. `${ENV.HOME}`.
+- `${SYS.NAME}` → `OS` (WINDOWS/LINUX), `OS2`, `USER`, `COMPUTER`, `CD` (current folder), `TEMP`, `YYYYMMDD`, `NOW`. Unknown name → `NOTFOUND`.
 
 `%` escape sequences (processed first):
 
@@ -215,7 +215,7 @@ if __name__ == "__main__":
 | `Sezione CONFIG non trovata` | `[CONFIG]` missing in the `.ini` file |
 | `Usate chiavi riservate …` | You used `RETURN.*` or `TS.*` in input: remove them |
 | `Type INI non NTJOBSAPP` / `NAME APP non precisato` | `TYPE` must start with `NTJOBS.APP.`; `NAME` non-empty |
-| `File richiesto non presente …` | A `FILE.*` (not `FILE.OUT.*`) is not in the launch folder — remember: only the base name is checked, and `$VARIABLES` must be defined in `[CONFIG]` |
+| `File richiesto non presente …` | A `FILE.*` (not `FILE.OUT.*`) is not in the launch folder — remember: only the base name is checked, and the `${...}` variables must be defined in `[CONFIG]` |
 | Exit code 1 / 2 | 1 = `Start` error (ini/log/config); 2 = error in one or more jobs (see `RETURN.TYPE=E` in the `.end`) |
 | `sID non valido …` / `Script non esistente …` (`Exec`) | `sID` letters/digits/`_`/`-` only; `sScript` must exist |
 | `ExecReturn` always returns `{}` | The child has not written the `.end` yet: call again with a fresh timeout; check the child started and `TYPE`/`NAME` in `dictConfig` are valid (see the child `.log`) |
@@ -235,3 +235,52 @@ The `test_acJobsApp.*` examples share `test_acJobsApp.ini` (they use it, not cre
 In every case just **include `acJobsApp`** in your project and follow the **usage template**: `Start → Run → End` with your callback function recording each outcome (`Return`/`jobReturn`/`JobReturn`).
 
 `aiSys.py` ships as a **support library** with small utility functions from **another project**; some of those functions are also **embedded (copied) into `acJobsApp.py`**, so the Python version stays a single dependency-free file. The `aiSys_man_it.md` / `aiSys_man_en.md` manuals describe using `aiSys` as a standalone library.
+
+## 12. Internal NTJ.* commands (flow control)
+
+`COMMAND`s starting with `NTJ.` are **not** passed to your `cbCommands`: the class executes them directly in `Run()`, which uses a program counter (not a plain loop) to support jumps and loops. They record `RETURN.TYPE/VALUE` + timestamps in the `.end` file by themselves. Available identically in all 3 Python, Java and VBA versions (see §11).
+
+| COMMAND | Parameters | Effect |
+|---|---|---|
+| `NTJ.EXIT` | optional `PARAM.VALUE` (final message) | Stops the sequence at once with success (`""`); later sections don't run |
+| `NTJ.GOTO` | `NTJ.TARGET=SECTION` | Jumps to the section (uppercase compare); if missing = error, script exits |
+| `NTJ.FOR` … `NTJ.NEXT` | `NTJ.VAR=NAME`, `NTJ.VAR.VALUES=a,b,c` | Repeats the body up to `NTJ.NEXT` for each value (nestable); each iteration `${NAME}` holds the current value (re-expanded at runtime) |
+| `NTJ.CASE` | `NTJ.VALUE`=discriminant, `NTJ.VALUE.A1`/`NTJ.TARGET.A1`… pairs, optional `NTJ.TARGET.ELSE` | Jumps to the first exactly-matching case; if none matches goes to `ELSE`, or to the next section when `ELSE` is missing |
+| `NTJ.VAR.READ` | `NTJ.VAR=NAME`, `NTJ.VAR.READ=file.ini` | Reads `NAME` from the file's `[CONFIG]` into CONFIG (resolved in `Start`, so `${NAME}` works in later sections) |
+| Include | `NTJ.INCLUDE.XX=file.ini` in `[CONFIG]` (`XX` = unique id) | Before execution appends the listed files' sections: unique section names (else error), `CONFIG` merged with new keys only, single level (no recursion) |
+
+Example (from `test_acJobsApp.ini`, used by the 3 tests with automatic `.end` checks):
+
+```ini
+[JOB_LOOP]
+COMMAND=NTJ.FOR
+NTJ.VAR=I
+NTJ.VAR.VALUES=1,2
+
+[JOB_ECHO]
+COMMAND=cmd.exe /c echo loop-${I} & exit 0
+
+[JOB_NEXT]
+COMMAND=NTJ.NEXT
+
+[JOB_CASE]
+COMMAND=NTJ.CASE
+NTJ.VALUE=go
+NTJ.VALUE.A1=stop
+NTJ.TARGET.A1=JOB_SKIP
+NTJ.VALUE.A2=go
+NTJ.TARGET.A2=JOB_HIT
+NTJ.TARGET.ELSE=JOB_END
+
+[JOB_GOTO]
+COMMAND=NTJ.GOTO
+NTJ.TARGET=JOB_END
+
+[JOB_END]
+COMMAND=NTJ.EXIT
+PARAM.VALUE=fine-test-ntj
+```
+
+Flow: `JOB_ECHO` runs twice (`${I}=1`, then `2`); `JOB_CASE` jumps to `JOB_HIT`; `JOB_GOTO` skips `JOB_NEVER`; `JOB_END` closes with message `fine-test-ntj` (checkable in `RETURN.VALUE`).
+
+Structural errors detected in `Start()` already (script not run): FOR without NEXT, orphan NEXT, CASE without `NTJ.VALUE` or with incomplete pairs, GOTO/CASE to missing sections (skipped when the target contains `$`), includes with missing/non-`.ini` files, duplicate sections or redefined `CONFIG`, VAR.READ with missing file/key. Runtime guard: max 100000 section executions (infinite-loop protection).

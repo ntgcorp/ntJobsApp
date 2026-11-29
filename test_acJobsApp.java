@@ -3,7 +3,8 @@
 //   javac acJobsApp.java test_acJobsApp.java
 //   java test_acJobsApp
 // Usa il file condiviso test_acJobsApp.ini (NON lo crea, NON lo cancella):
-// esegue i job con Start -> Run -> End e pulisce solo .end e .log generati.
+// esegue i job con start -> run -> end, verifica gli esiti NTJ.* nel .end
+// e pulisce solo .end e .log generati.
 // La callback supporta COMMAND=SHELL (esegue PARAM.CMD) e, in alternativa,
 // esegue direttamente il valore di COMMAND come comando di shell
 // (es. COMMAND=cmd.exe /c dir *.* /b).
@@ -45,6 +46,34 @@ public class test_acJobsApp {
         }
     }
 
+    private static String getOpt(Map<String, Map<String, String>> data, String sSect, String sKey) {
+        if (data == null || !data.containsKey(sSect)) return null;
+        Map<String, String> sec = data.get(sSect);
+        if (sec == null || !sec.containsKey(sKey)) return null;
+        return sec.get(sKey);
+    }
+
+    /** Verifica gli esiti NTJ.* riletti dal .end. Ritorna n. fallimenti. */
+    private static int verifyNtj(Map<String, Map<String, String>> end, int nExit) {
+        String[][] checks = {
+            {"exit code 0", String.valueOf(nExit), "0"},
+            {"JOB_HIT eseguito S", getOpt(end, "JOB_HIT", "RETURN.TYPE"), "S"},
+            {"JOB_END messaggio EXIT", getOpt(end, "JOB_END", "RETURN.VALUE"), "fine-test-ntj"},
+            {"JOB_ECHO ciclo S", getOpt(end, "JOB_ECHO", "RETURN.TYPE"), "S"},
+            {"JOB_LOOP ciclo S", getOpt(end, "JOB_LOOP", "RETURN.TYPE"), "S"},
+            {"JOB_CASE salto S", getOpt(end, "JOB_CASE", "RETURN.TYPE"), "S"},
+            {"JOB_SKIP saltato", getOpt(end, "JOB_SKIP", "RETURN.TYPE"), null},
+            {"JOB_NEVER saltato", getOpt(end, "JOB_NEVER", "RETURN.TYPE"), null},
+        };
+        int nFail = 0;
+        for (String[] c : checks) {
+            boolean ok = (c[2] == null) ? (c[1] == null) : c[2].equals(c[1]);
+            System.out.println("CHECK " + c[0] + ": " + (ok ? "PASS" : "FAIL (trovato=" + c[1] + ")"));
+            if (!ok) nFail++;
+        }
+        return nFail;
+    }
+
     public static void main(String[] args) {
         String sBase = System.getProperty("user.dir", ".");
         final String sWorkDir = sBase;
@@ -78,10 +107,20 @@ public class test_acJobsApp {
         }
         System.out.println("Exit code: " + nExit);
 
-        // Pulizia dei soli artefatti generati (l'ini condiviso resta)
+        // Verifica esiti NTJ.* prima della pulizia
         int dot = sIni.lastIndexOf('.');
-        new File(dot >= 0 ? sIni.substring(0, dot) + ".end" : sIni + ".end").delete();
+        String sEnd = (dot >= 0 ? sIni.substring(0, dot) : sIni) + ".end";
+        acJobsApp.IniRead rd = acJobsApp.readIniToDict(sEnd);
+        int nFail = 99;
+        if (rd.err == null || rd.err.isEmpty()) {
+            nFail = verifyNtj(rd.data, nExit);
+        } else {
+            System.out.println("CHECK file .end illeggibile -> FAIL");
+        }
+
+        // Pulizia dei soli artefatti generati (l'ini condiviso resta)
+        new File(sEnd).delete();
         new File(sBase, "test_acJobsApp.log").delete();
-        System.out.println("Test completato.");
+        System.out.println(nFail == 0 ? "Test completato." : "Test completato con verifiche FALLITE.");
     }
 }

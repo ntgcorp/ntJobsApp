@@ -184,7 +184,7 @@ def Expand(sText: str, dictConfig: Dict[str, str]) -> str:
         sText = sText.replace('%n', '\n')
         sText = sText.replace('%$', '$')
         
-        # Fase 2: $SYS. e $ENV.
+        # Fase 2: ${SYS.} e ${ENV.}
         def repl_sys_env(match):
             prefix = match.group(1)
             varname = match.group(2)
@@ -223,13 +223,13 @@ def Expand(sText: str, dictConfig: Dict[str, str]) -> str:
                 }
                 return sys_vars.get(varname, "NOTFOUND")
             return match.group(0)
-        sText = re.sub(r'\$(SYS\.|ENV\.)([A-Za-z0-9_]+)', repl_sys_env, sText)
+        sText = re.sub(r'\$\{(SYS\.|ENV\.)([A-Za-z0-9_]+)\}', repl_sys_env, sText)
         
-        # Fase 3: $NOMEVAR da dictConfig
+        # Fase 3: ${NOMEVAR} da dictConfig
         def repl_config(match):
             varname = match.group(1)
             return dictConfig.get(varname, match.group(0))
-        sText = re.sub(r'\$([A-Za-z0-9_]+)', repl_config, sText)
+        sText = re.sub(r'\$\{([A-Za-z0-9_]+)\}', repl_config, sText)
         
         return sText
     except Exception as e:

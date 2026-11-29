@@ -15,7 +15,8 @@ from typing import Dict, List, Any, Optional, Tuple, Union
 # =============================================================================
 # COSTANTI E VARIABILI GLOBALI
 # =============================================================================
-NTJOBSAPP_VER = "2024102412"  # Formato YYYYMMDDHH (statico, come da specifica)
+NTJOBSAPP_VER = "2026100900"  # Formato YYYYMMDDHH (statico, come da specifica)
+NTJ_MAX_STEPS = 10000         # Salvaguardia runtime: max esecuzioni di sezione (anti loop infinito GOTO/FOR)
 
 # =============================================================================
 # FUNZIONI DI SUPPORTO INGLOBATE (ex-aiSys)
@@ -110,7 +111,7 @@ def Expand(sText: str, dictConfig: Dict[str, str]) -> str:
         sText = sText.replace('%n', '\n')
         sText = sText.replace('%$', '$')
 
-        # Fase 2: $SYS. e $ENV.
+        # Fase 2: ${SYS.} e ${ENV.}
         def repl_sys_env(match):
             prefix = match.group(1)
             varname = match.group(2)
@@ -149,13 +150,13 @@ def Expand(sText: str, dictConfig: Dict[str, str]) -> str:
                 }
                 return sys_vars.get(varname, "NOTFOUND")
             return match.group(0)
-        sText = re.sub(r'\$(SYS\.|ENV\.)([A-Za-z0-9_]+)', repl_sys_env, sText)
+        sText = re.sub(r'\$\{(SYS\.|ENV\.)([A-Za-z0-9_]+)\}', repl_sys_env, sText)
 
-        # Fase 3: $NOMEVAR da dictConfig
+        # Fase 3: ${NOMEVAR} da dictConfig
         def repl_config(match):
             varname = match.group(1)
             return dictConfig.get(varname, match.group(0))
-        sText = re.sub(r'\$([A-Za-z0-9_]+)', repl_config, sText)
+        sText = re.sub(r'\$\{([A-Za-z0-9_]+)\}', repl_config, sText)
 
         return sText
     except Exception as e:
@@ -401,6 +402,18 @@ class acJobsApp:
         self.dictJobs = {sec.upper(): {k.upper(): v for k, v in vals.items()} for sec, vals in self.dictJobs.items()}
         print(f"Letto {self.sJobIni}")
 
+        # 5b. Merge NTJ.INCLUDE.XX da CONFIG (accoda sezioni prima di controlli/espansioni)
+        sResult = self._MergeIncludes()
+        if sResult:
+            print("Eseguita ntjobsapp." + sProc + ": " + sResult)
+            return sResult
+
+        # 5c. Risoluzione NTJ.VAR.READ (iniezione variabili in CONFIG prima dell'espansione)
+        sResult = self._ResolveVarRead()
+        if sResult:
+            print("Eseguita ntjobsapp." + sProc + ": " + sResult)
+            return sResult
+
         # 5. Verifica chiavi riservate
         RESERVED = ["TS.START", "TS.END", "RETURN.TYPE", "RETURN.VALUE"]
         RESERVED_PREFIX = "RETURN.FILE."
@@ -419,9 +432,15 @@ class acJobsApp:
             print("Eseguita ntjobsapp." + sProc + ": " + sResult)
             return sResult
 
+        # 6b. Validazione strutturale NTJ.* (FOR/NEXT, CASE, GOTO statici)
+        sResult = self._ValidateNtj()
+        if sResult:
+            print("Eseguita ntjobsapp." + sProc + ": " + sResult)
+            return sResult
+
         # 7. ESPANSIONE MULTI-PASS CONFIG (2 cicli)
         # Va prima della verifica FILE.* perche' i valori possono
-        # contenere $variabili definite in CONFIG.
+        # contenere variabili ${...} definite in CONFIG.
         config_section = self.dictJobs.get("CONFIG", {})
         for _ in range(2):
             config_temp = config_section.copy()
@@ -507,6 +526,169 @@ class acJobsApp:
         self.sJobIni = sFileTemp
         return sResult
 
+    def _MergeIncludes(self) -> str:
+        """Accoda alla catena le sezioni dei file NTJ.INCLUDE.XX di CONFIG.
+
+        Eseguito in Start dopo la lettura dell'ini principale e prima di
+        controlli/espansioni/verifiche. La CONFIG inclusa viene fusa (solo
+        chiavi nuove); include annidati ignorati; sezioni duplicate = errore.
+        """
+        sProc = "_MergeIncludes"
+        try:
+            cfg = self.dictJobs.get("CONFIG", {})
+            incKeys = sorted([k for k in cfg.keys() if k.startswith("NTJ.INCLUDE.")])
+            if not incKeys:
+                return ""
+            sBase = os.path.dirname(os.path.abspath(self.sJobIni)) or os.getcwd()
+            for k in incKeys:
+                sFile = str(cfg.get(k, "")).strip()
+                if not sFile:
+                    return ErrorProc(f"NTJ.INCLUDE senza file {k}", sProc)
+                if not sFile.lower().endswith(".ini"):
+                    return ErrorProc(f"NTJ.INCLUDE non .ini {sFile}", sProc)
+                sPath = sFile if os.path.isabs(NormalizePath(sFile)) else os.path.join(sBase, NormalizePath(sFile))
+                sPath = NormalizePath(sPath)
+                if not os.path.isfile(sPath):
+                    return ErrorProc(f"NTJ.INCLUDE file non esistente {sPath}", sProc)
+                sRead, dInc = read_ini_to_dict(sPath)
+                if sRead:
+                    return ErrorProc(sRead, sProc)
+                dUp = {sec.upper(): {kk.upper(): vv for kk, vv in vals.items()} for sec, vals in dInc.items()}
+                if "CONFIG" in dUp:
+                    for kk, vv in dUp["CONFIG"].items():
+                        if kk.startswith("NTJ.INCLUDE."):
+                            continue
+                        if kk in cfg:
+                            return ErrorProc(f"NTJ.INCLUDE ridefinisce CONFIG {kk} da {sPath}", sProc)
+                        cfg[kk] = vv
+                for sec, vals in dUp.items():
+                    if sec == "CONFIG":
+                        continue
+                    if sec in self.dictJobs:
+                        return ErrorProc(f"NTJ.INCLUDE sezione duplicata {sec} da {sPath}", sProc)
+                    self.dictJobs[sec] = vals
+                print(f"Incluso {sPath}")
+            return ""
+        except Exception as e:
+            return ErrorProc(str(e), sProc)
+
+    def _ResolveVarRead(self) -> str:
+        """Inietta in CONFIG le variabili delle sezioni NTJ.VAR.READ (in ordine catena).
+
+        Legge NTJ.VAR dalla CONFIG del file NTJ.VAR.READ. Eseguito in Start
+        dopo il merge degli include e prima dell'espansione, cosi' le sezioni
+        successive possono usare ${NOME}. A runtime la sezione registra solo S.
+        """
+        sProc = "_ResolveVarRead"
+        try:
+            sBase = os.path.dirname(os.path.abspath(self.sJobIni)) or os.getcwd()
+            for sec, vals in self.dictJobs.items():
+                if sec == "CONFIG" or not isinstance(vals, dict):
+                    continue
+                if str(vals.get("COMMAND", "")).upper() != "NTJ.VAR.READ":
+                    continue
+                sVar = str(vals.get("NTJ.VAR", "")).strip().upper()
+                sFile = str(vals.get("NTJ.VAR.READ", "")).strip()
+                if not sVar:
+                    return ErrorProc(f"NTJ.VAR mancante in {sec}", sProc)
+                if not sFile:
+                    return ErrorProc(f"NTJ.VAR.READ senza file in {sec}", sProc)
+                if not sFile.lower().endswith(".ini"):
+                    return ErrorProc(f"NTJ.VAR.READ non .ini {sFile} in {sec}", sProc)
+                sPath = sFile if os.path.isabs(NormalizePath(sFile)) else os.path.join(sBase, NormalizePath(sFile))
+                sPath = NormalizePath(sPath)
+                if not os.path.isfile(sPath):
+                    return ErrorProc(f"NTJ.VAR.READ file non esistente {sPath} in {sec}", sProc)
+                sRead, dInc = read_ini_to_dict(sPath)
+                if sRead:
+                    return ErrorProc(sRead, sProc)
+                fileCfg = {}
+                for fsec, fvals in dInc.items():
+                    if fsec.upper() == "CONFIG":
+                        fileCfg = {kk.upper(): vv for kk, vv in fvals.items()}
+                        break
+                if not fileCfg:
+                    return ErrorProc(f"NTJ.VAR.READ senza CONFIG in {sPath}", sProc)
+                if sVar not in fileCfg:
+                    return ErrorProc(f"NTJ.VAR.READ chiave {sVar} non trovata in {sPath}", sProc)
+                self.dictJobs["CONFIG"][sVar] = fileCfg[sVar]
+                print(f"Letta variabile {sVar} da {sPath}")
+            return ""
+        except Exception as e:
+            return ErrorProc(str(e), sProc)
+
+    def _CheckNtjTarget(self, sTarget: str) -> str:
+        """Valida una destinazione statica di salto. Ritorna messaggio puro o ''.
+
+        Salta il controllo se il target contiene '$' (dinamico, verifica a runtime).
+        Il wrapping con ErrorProc lo fa il chiamante (niente doppie intestazioni).
+        """
+        sT = str(sTarget or "").strip()
+        if not sT:
+            return "NTJ.TARGET mancante o vuoto"
+        if "$" in sT:
+            return ""
+        if sT.upper() == "CONFIG" or sT.upper() not in self.dictJobs:
+            return f"NTJ.TARGET non trovato: {sT}"
+        return ""
+
+    def _ValidateNtj(self) -> str:
+        """Validazione strutturale dei comandi interni NTJ.*. Ritorna errore o ''.
+
+        Controlla: FOR (NTJ.VAR e NTJ.VAR.VALUES obbligatori, NEXT corrispondente),
+        NEXT orfano, CASE (NTJ.VALUE obbligatorio, coppie VALUE/TARGET complete),
+        GOTO/CASE con destinazioni statiche esistenti, comandi NTJ.* sconosciuti.
+        """
+        sProc = "_ValidateNtj"
+        try:
+            order = [s for s in self.dictJobs.keys() if s != "CONFIG"]
+            depth = 0
+            for sec in order:
+                vals = self.dictJobs[sec]
+                if not isinstance(vals, dict):
+                    continue
+                sCmd = str(vals.get("COMMAND", "")).upper()
+                if sCmd == "NTJ.FOR":
+                    if not str(vals.get("NTJ.VAR", "")).strip():
+                        return ErrorProc(f"NTJ.VAR mancante in {sec}", sProc)
+                    if "NTJ.VAR.VALUES" not in vals:
+                        return ErrorProc(f"NTJ.VAR.VALUES mancante in {sec}", sProc)
+                    depth += 1
+                elif sCmd == "NTJ.NEXT":
+                    if depth == 0:
+                        return ErrorProc(f"NTJ.NEXT senza FOR in {sec}", sProc)
+                    depth -= 1
+                elif sCmd == "NTJ.GOTO":
+                    sErr = self._CheckNtjTarget(vals.get("NTJ.TARGET", ""))
+                    if sErr:
+                        return ErrorProc(f"{sErr} in {sec}", sProc)
+                elif sCmd == "NTJ.CASE":
+                    if "NTJ.VALUE" not in vals:
+                        return ErrorProc(f"NTJ.VALUE mancante in {sec}", sProc)
+                    valSuff = {k[len("NTJ.VALUE."):] for k in vals.keys()
+                               if k.startswith("NTJ.VALUE.") and k != "NTJ.VALUE"}
+                    tgtSuff = {k[len("NTJ.TARGET."):] for k in vals.keys()
+                               if k.startswith("NTJ.TARGET.") and k != "NTJ.TARGET.ELSE"}
+                    if valSuff != tgtSuff:
+                        return ErrorProc(f"NTJ.CASE coppie incomplete in {sec}", sProc)
+                    for suf in sorted(tgtSuff):
+                        sErr = self._CheckNtjTarget(vals.get("NTJ.TARGET." + suf, ""))
+                        if sErr:
+                            return ErrorProc(f"{sErr} in {sec}", sProc)
+                    if str(vals.get("NTJ.TARGET.ELSE", "")).strip():
+                        sErr = self._CheckNtjTarget(vals.get("NTJ.TARGET.ELSE", ""))
+                        if sErr:
+                            return ErrorProc(f"{sErr} in {sec}", sProc)
+                elif sCmd in ("NTJ.EXIT", "NTJ.VAR.READ"):
+                    pass
+                elif sCmd.startswith("NTJ."):
+                    return ErrorProc(f"Comando interno sconosciuto {sCmd} in {sec}", sProc)
+            if depth != 0:
+                return ErrorProc("NTJ.FOR senza NTJ.NEXT", sProc)
+            return ""
+        except Exception as e:
+            return ErrorProc(str(e), sProc)
+
     def Config(self, sKey: str) -> str:
         return DictExist(self.dictJobs.get("CONFIG", {}), sKey, "")
 
@@ -537,26 +719,180 @@ class acJobsApp:
         print("Eseguita ntjobsapp." + sProc + ": " + sResult)
         return sResult
 
+    def _RecordNtj(self, sKey: str, sType: str, sValue: str) -> None:
+        """Registra l'esito di un comando interno nella sua sezione (come Return)."""
+        self.dictJob["RETURN.TYPE"] = sType
+        self.dictJob["RETURN.VALUE"] = sValue
+        self.AddTimestamp(self.dictJob)
+        self.dictJobs[sKey] = dict(self.dictJob)
+
+    def _RebuildLoopVars(self, loopStack: list) -> dict:
+        """Ricostruisce le variabili di ciclo attive dallo stack (interna vince)."""
+        loopVars = {}
+        for fr in loopStack:
+            loopVars[fr["VAR"]] = fr["VALUES"][fr["IDX"]]
+        return loopVars
+
     def Run(self, cbCommands) -> str:
         sResult = ""
-        for sKey in self.dictJobs:
-            if sKey == "CONFIG": continue
+        order = [s for s in self.dictJobs.keys() if s != "CONFIG"]
+        index = {s: i for i, s in enumerate(order)}
+        loopStack = []
+        loopVars = {}
+        pc = 0
+        nSteps = 0
+        while 0 <= pc < len(order):
+            nSteps += 1
+            if nSteps > NTJ_MAX_STEPS:
+                sResult = ErrorProc("Limite iterazioni superato (possibile loop infinito)", "Run")
+                self.Log(sResult)
+                return sResult
+            sKey = order[pc]
             print(f"Esecuzione Command {sKey}")
-            
-            self.dictJob = self.dictJobs[sKey].copy()
-            self.sCommand = DictExist(self.dictJob, "COMMAND", "")
-            
+            rawSec = self.dictJobs[sKey]
+            if loopVars:
+                ctx = dict(self.dictJobs.get("CONFIG", {}))
+                ctx.update(loopVars)
+                self.dictJob = ExpandDict(dict(rawSec), ctx)
+            else:
+                self.dictJob = dict(rawSec)
+            self.sCommand = str(DictExist(self.dictJob, "COMMAND", "") or "")
+            sCmdU = self.sCommand.upper()
+
+            # --- NTJ.EXIT: termina la sequenza con successo ---
+            if sCmdU == "NTJ.EXIT":
+                sMsg = str(DictExist(self.dictJob, "PARAM.VALUE", "") or "")
+                self._RecordNtj(sKey, "S", sMsg)
+                self.Log1(f"Eseguito comando interno: NTJ.EXIT, Sezione: {sKey}, TS: {Timestamp()}")
+                loopStack = []
+                loopVars = {}
+                sResult = ""
+                break
+
+            # --- NTJ.GOTO: salto incondizionato ---
+            if sCmdU == "NTJ.GOTO":
+                sRawTgt = str(DictExist(self.dictJob, "NTJ.TARGET", "") or "").strip()
+                sTgt = sRawTgt.upper()
+                if not sTgt or sTgt not in index:
+                    sResult = ErrorProc(f"NTJ.TARGET non trovato: {sRawTgt}", "Run")
+                    self._RecordNtj(sKey, "E", sResult)
+                    self.Log(sResult)
+                    break
+                self._RecordNtj(sKey, "S", sTgt)
+                self.Log1(f"Eseguito comando interno: NTJ.GOTO {sTgt}, Sezione: {sKey}, TS: {Timestamp()}")
+                loopStack = []
+                loopVars = {}
+                pc = index[sTgt]
+                continue
+
+            # --- NTJ.FOR: apre un ciclo (nidificabile) ---
+            if sCmdU == "NTJ.FOR":
+                sVar = str(DictExist(self.dictJob, "NTJ.VAR", "") or "").strip().upper()
+                sVals = str(DictExist(self.dictJob, "NTJ.VAR.VALUES", "") or "")
+                values = [v.strip() for v in sVals.split(",")]
+                values = [v for v in values if v != ""]
+                self._RecordNtj(sKey, "S", f"{sVar} in {len(values)} valori")
+                self.Log1(f"Eseguito comando interno: NTJ.FOR {sVar}, Sezione: {sKey}, TS: {Timestamp()}")
+                if not values:
+                    depth = 0
+                    j = pc + 1
+                    while j < len(order):
+                        c = str(self.dictJobs[order[j]].get("COMMAND", "")).upper()
+                        if c == "NTJ.FOR":
+                            depth += 1
+                        elif c == "NTJ.NEXT":
+                            if depth == 0:
+                                break
+                            depth -= 1
+                        j += 1
+                    pc = j + 1
+                    continue
+                loopStack.append({"VAR": sVar, "VALUES": values, "IDX": 0, "FOR_PC": pc})
+                loopVars = self._RebuildLoopVars(loopStack)
+                pc += 1
+                continue
+
+            # --- NTJ.NEXT: chiude il ciclo piu' interno ---
+            if sCmdU == "NTJ.NEXT":
+                if not loopStack:
+                    sResult = ErrorProc("NTJ.NEXT senza FOR", "Run")
+                    self._RecordNtj(sKey, "E", sResult)
+                    self.Log(sResult)
+                    break
+                fr = loopStack[-1]
+                fr["IDX"] += 1
+                self._RecordNtj(sKey, "S", f"Ciclo {fr['VAR']}: {fr['IDX']}/{len(fr['VALUES'])}")
+                self.Log1(f"Eseguito comando interno: NTJ.NEXT, Sezione: {sKey}, TS: {Timestamp()}")
+                if fr["IDX"] < len(fr["VALUES"]):
+                    loopVars = self._RebuildLoopVars(loopStack)
+                    pc = fr["FOR_PC"] + 1
+                else:
+                    loopStack.pop()
+                    loopVars = self._RebuildLoopVars(loopStack)
+                    pc += 1
+                continue
+
+            # --- NTJ.CASE: salto condizionale ---
+            if sCmdU == "NTJ.CASE":
+                sDisc = str(DictExist(self.dictJob, "NTJ.VALUE", "") or "")
+                sDest = ""
+                for k in self.dictJob.keys():
+                    if k.startswith("NTJ.VALUE.") and k != "NTJ.VALUE":
+                        if str(self.dictJob[k]) == sDisc:
+                            sDest = str(DictExist(self.dictJob, "NTJ.TARGET." + k[len("NTJ.VALUE."):], "") or "").strip()
+                            break
+                if not sDest:
+                    sDest = str(DictExist(self.dictJob, "NTJ.TARGET.ELSE", "") or "").strip()
+                if sDest:
+                    sDu = sDest.upper()
+                    if sDu not in index:
+                        sResult = ErrorProc(f"NTJ.TARGET non trovato: {sDest}", "Run")
+                        self._RecordNtj(sKey, "E", sResult)
+                        self.Log(sResult)
+                        break
+                    self._RecordNtj(sKey, "S", "-> " + sDu)
+                    self.Log1(f"Eseguito comando interno: NTJ.CASE -> {sDu}, Sezione: {sKey}, TS: {Timestamp()}")
+                    loopStack = []
+                    loopVars = {}
+                    pc = index[sDu]
+                    continue
+                self._RecordNtj(sKey, "S", "(next)")
+                self.Log1(f"Eseguito comando interno: NTJ.CASE (next), Sezione: {sKey}, TS: {Timestamp()}")
+                pc += 1
+                continue
+
+            # --- NTJ.VAR.READ: gia' risolta in Start, registra solo S ---
+            if sCmdU == "NTJ.VAR.READ":
+                self._RecordNtj(sKey, "S", str(DictExist(self.dictJob, "NTJ.VAR.READ", "") or ""))
+                self.Log1(f"Eseguito comando interno: NTJ.VAR.READ, Sezione: {sKey}, TS: {Timestamp()}")
+                pc += 1
+                continue
+
+            # --- NTJ.* sconosciuto ---
+            if sCmdU.startswith("NTJ."):
+                sResult = ErrorProc(f"Comando interno sconosciuto: {self.sCommand}", "Run")
+                self._RecordNtj(sKey, "E", sResult)
+                self.Log(sResult)
+                break
+
+            # --- Job normale via callback ---
             if not self.sCommand:
                 sResult = f"COMMAND non trovato in {sKey}"
                 self.Log(sResult)
             else:
                 self.Log1(f"Eseguo il comando: {self.sCommand}, Sezione : {sKey}, TS: {Timestamp()}, Risultato: {sResult}")
                 sResult = cbCommands(self.dictJob)
-                self.dictJobs[sKey] = self.dictJob.copy()
+                # Riporta nella catena solo le chiavi NUOVE (RETURN.*, TS.*):
+                # mai i valori riespansi, cosi' i template ${VAR} dei cicli FOR
+                # restano intatti per le iterazioni successive.
+                for k, v in self.dictJob.items():
+                    if k not in self.dictJobs[sKey]:
+                        self.dictJobs[sKey][k] = v
                 self.Log1(f"Eseguito il comando: {self.sCommand}, Sezione : {sKey}, TS: {Timestamp()}, Risultato: {sResult}")
-            
+
             if sResult and self.bErrExit:
                 break
+            pc += 1
         return sResult
 
     def End(self, sResult: str) -> None:

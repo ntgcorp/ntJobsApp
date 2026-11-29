@@ -31,12 +31,12 @@ aiSys.format_timedelta(3661)       # "01:01:01"
 ## 3. Variables and expansion (`Expand`)
 
 ```python
-s = aiSys.Expand("Hello $USER", {"USER": "Mario"})       # "Hello Mario"
-d2 = aiSys.ExpandDict({"A": "$X", "B": "fixed"}, {"X": "1"})
+s = aiSys.Expand("Hello ${USER}", {"USER": "Mario"})       # "Hello Mario"
+d2 = aiSys.ExpandDict({"A": "${X}", "B": "fixed"}, {"X": "1"})
 s2 = aiSys.ExpandConvert('says "hi"\n100% $')            # inverse encoding, for later use with Expand
 ```
 
-`Expand` processing order: (1) `%` escapes (`%##`→`#`, `%#`→`"`, `%%`→`%`, `%n`→newline, `%$`→`$`); (2) `$ENV.NAME` (environment, `""` if missing) and `$SYS.NAME` (`OS, OS2, USER, COMPUTER, CD, TEMP, YYYYMMDD, NOW`; unknown → `NOTFOUND`); (3) `$NAME` looked up in `dictConfig` (left literal if missing). Names are case-sensitive, no spaces. See also the `acJobsApp` manual §4 for `.ini` usage.
+`Expand` processing order: (1) `%` escapes (`%##`→`#`, `%#`→`"`, `%%`→`%`, `%n`→newline, `%$`→`$`); (2) `${ENV.NAME}` (environment, `""` if missing) and `${SYS.NAME}` (`OS, OS2, USER, COMPUTER, CD, TEMP, YYYYMMDD, NOW`; unknown → `NOTFOUND`); (3) `${NAME}` looked up in `dictConfig` (left literal if missing). Names are case-sensitive, no spaces. See also the `acJobsApp` manual §4 for `.ini` usage.
 
 ## 4. Config: reading, defaults, parsing
 
@@ -127,6 +127,6 @@ If the log is not initialized (`sLog == ""`), `Log` writes to console only.
 import aiSys
 oLog = aiSys.acLog(); oLog.Start(sLogfile="demo", sLogFolder=".")
 sErr, dCfg = aiSys.read_ini_to_dict("conf.ini")
-sOut = aiSys.Expand("Output to $OUT_DIR", dCfg.get("CONFIG", {}))
+sOut = aiSys.Expand("Output to ${OUT_DIR}", dCfg.get("CONFIG", {}))
 oLog.Log1(f"Start {aiSys.Timestamp()} -> {sOut}")
 ```

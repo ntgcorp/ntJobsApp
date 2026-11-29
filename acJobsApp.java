@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
 public class acJobsApp {
 
     public static final String NTJOBSAPP_VER = "2024102412"; // Formato YYYYMMDDHH (statico, come da specifica)
+    public static final int NTJ_MAX_STEPS = 100000; // Salvaguardia runtime anti loop infinito GOTO/FOR
 
     // =========================================================================
     // FUNZIONI DI SUPPORTO (ex-aiSys, inglobate)
@@ -120,8 +121,8 @@ public class acJobsApp {
             sText = sText.replace("%%", "%");
             sText = sText.replace("%n", "\n");
             sText = sText.replace("%$", "$");
-            // Fase 2: $SYS. e $ENV.
-            Pattern pSysEnv = Pattern.compile("\\$(SYS\\.|ENV\\.)([A-Za-z0-9_]+)");
+            // Fase 2: ${SYS.} e ${ENV.}
+            Pattern pSysEnv = Pattern.compile("\\$\\{(SYS\\.|ENV\\.)([A-Za-z0-9_]+)\\}");
             Matcher m = pSysEnv.matcher(sText);
             StringBuffer sb = new StringBuffer();
             while (m.find()) {
@@ -138,9 +139,9 @@ public class acJobsApp {
             }
             m.appendTail(sb);
             sText = sb.toString();
-            // Fase 3: $NOMEVAR da dictConfig (se manca resta letterale)
+            // Fase 3: ${NOMEVAR} da dictConfig (se manca resta letterale)
             final Map<String, String> cfg = dictConfig;
-            Pattern pCfg = Pattern.compile("\\$([A-Za-z0-9_]+)");
+            Pattern pCfg = Pattern.compile("\\$\\{([A-Za-z0-9_]+)\\}");
             Matcher m2 = pCfg.matcher(sText);
             StringBuffer sb2 = new StringBuffer();
             while (m2.find()) {
@@ -422,6 +423,20 @@ public class acJobsApp {
         }
         System.out.println("Letto " + this.sJobIni);
 
+        // Merge NTJ.INCLUDE.XX da CONFIG (accoda sezioni prima di controlli/espansioni)
+        sResult = mergeIncludes();
+        if (sResult != null && !sResult.isEmpty()) {
+            System.out.println("Eseguita ntjobsapp." + sProc + ": " + sResult);
+            return sResult;
+        }
+
+        // Risoluzione NTJ.VAR.READ (iniezione variabili in CONFIG prima dell'espansione)
+        sResult = resolveVarRead();
+        if (sResult != null && !sResult.isEmpty()) {
+            System.out.println("Eseguita ntjobsapp." + sProc + ": " + sResult);
+            return sResult;
+        }
+
         String[] reserved = {"TS.START", "TS.END", "RETURN.TYPE", "RETURN.VALUE"};
         for (Map.Entry<String, Map<String, String>> sec : this.dictJobs.entrySet()) {
             if (sec.getValue() == null) continue;
@@ -441,6 +456,13 @@ public class acJobsApp {
 
         if (!this.dictJobs.containsKey("CONFIG")) {
             sResult = errorProc("Sezione CONFIG non trovata in file " + this.sJobIni, sProc);
+            System.out.println("Eseguita ntjobsapp." + sProc + ": " + sResult);
+            return sResult;
+        }
+
+        // Validazione strutturale NTJ.* (FOR/NEXT, CASE, GOTO statici)
+        sResult = validateNtj();
+        if (sResult != null && !sResult.isEmpty()) {
             System.out.println("Eseguita ntjobsapp." + sProc + ": " + sResult);
             return sResult;
         }
@@ -552,6 +574,178 @@ public class acJobsApp {
         return v == null ? "" : v;
     }
 
+    /** Accoda alla catena le sezioni dei file NTJ.INCLUDE.XX di CONFIG (Start, prima dei controlli). */
+    public String mergeIncludes() {
+        String sProc = "_MergeIncludes";
+        try {
+            Map<String, String> cfg = this.dictJobs.get("CONFIG");
+            if (cfg == null) return "";
+            List<String> incKeys = new ArrayList<String>();
+            for (String k : cfg.keySet()) { if (k.startsWith("NTJ.INCLUDE.")) incKeys.add(k); }
+            java.util.Collections.sort(incKeys);
+            if (incKeys.isEmpty()) return "";
+            String sBase = new File(this.sJobIni).getAbsoluteFile().getParent();
+            if (sBase == null || sBase.isEmpty()) sBase = System.getProperty("user.dir", ".");
+            for (String k : incKeys) {
+                String sFile = cfg.get(k) == null ? "" : cfg.get(k).trim();
+                if (sFile.isEmpty()) return errorProc("NTJ.INCLUDE senza file " + k, sProc);
+                if (!sFile.toLowerCase().endsWith(".ini")) return errorProc("NTJ.INCLUDE non .ini " + sFile, sProc);
+                File f = new File(normalizePath(sFile));
+                String sPath = normalizePath(f.isAbsolute() ? f.getPath() : new File(sBase, f.getPath()).getPath());
+                if (!new File(sPath).isFile()) return errorProc("NTJ.INCLUDE file non esistente " + sPath, sProc);
+                IniRead rd = readIniToDict(sPath);
+                if (rd.err != null && !rd.err.isEmpty()) return errorProc(rd.err, sProc);
+                Map<String, Map<String, String>> dUp = new LinkedHashMap<String, Map<String, String>>();
+                for (Map.Entry<String, Map<String, String>> sec : rd.data.entrySet()) {
+                    Map<String, String> upper = new LinkedHashMap<String, String>();
+                    if (sec.getValue() != null) {
+                        for (Map.Entry<String, String> kv : sec.getValue().entrySet()) {
+                            upper.put(kv.getKey() == null ? "" : kv.getKey().toUpperCase(), kv.getValue());
+                        }
+                    }
+                    dUp.put(sec.getKey() == null ? "" : sec.getKey().toUpperCase(), upper);
+                }
+                if (dUp.containsKey("CONFIG")) {
+                    for (Map.Entry<String, String> e : dUp.get("CONFIG").entrySet()) {
+                        if (e.getKey().startsWith("NTJ.INCLUDE.")) continue;
+                        if (cfg.containsKey(e.getKey())) return errorProc("NTJ.INCLUDE ridefinisce CONFIG " + e.getKey() + " da " + sPath, sProc);
+                        cfg.put(e.getKey(), e.getValue());
+                    }
+                }
+                for (Map.Entry<String, Map<String, String>> sec : dUp.entrySet()) {
+                    if ("CONFIG".equals(sec.getKey())) continue;
+                    if (this.dictJobs.containsKey(sec.getKey())) return errorProc("NTJ.INCLUDE sezione duplicata " + sec.getKey() + " da " + sPath, sProc);
+                    this.dictJobs.put(sec.getKey(), sec.getValue());
+                }
+                System.out.println("Incluso " + sPath);
+            }
+            return "";
+        } catch (Exception e) { return errorProc(String.valueOf(e.getMessage()), sProc); }
+    }
+
+    /** Inietta in CONFIG le variabili delle sezioni NTJ.VAR.READ (Start, prima dell'espansione). */
+    public String resolveVarRead() {
+        String sProc = "_ResolveVarRead";
+        try {
+            String sBase = new File(this.sJobIni).getAbsoluteFile().getParent();
+            if (sBase == null || sBase.isEmpty()) sBase = System.getProperty("user.dir", ".");
+            for (Map.Entry<String, Map<String, String>> sec : this.dictJobs.entrySet()) {
+                if ("CONFIG".equals(sec.getKey()) || sec.getValue() == null) continue;
+                String cmd = sec.getValue().get("COMMAND");
+                if (cmd == null || !"NTJ.VAR.READ".equals(cmd.toUpperCase())) continue;
+                String sVar = sec.getValue().get("NTJ.VAR");
+                sVar = (sVar == null ? "" : sVar.trim().toUpperCase());
+                String sFile = sec.getValue().get("NTJ.VAR.READ");
+                sFile = (sFile == null ? "" : sFile.trim());
+                if (sVar.isEmpty()) return errorProc("NTJ.VAR mancante in " + sec.getKey(), sProc);
+                if (sFile.isEmpty()) return errorProc("NTJ.VAR.READ senza file in " + sec.getKey(), sProc);
+                if (!sFile.toLowerCase().endsWith(".ini")) return errorProc("NTJ.VAR.READ non .ini " + sFile + " in " + sec.getKey(), sProc);
+                File f = new File(normalizePath(sFile));
+                String sPath = normalizePath(f.isAbsolute() ? f.getPath() : new File(sBase, f.getPath()).getPath());
+                if (!new File(sPath).isFile()) return errorProc("NTJ.VAR.READ file non esistente " + sPath + " in " + sec.getKey(), sProc);
+                IniRead rd = readIniToDict(sPath);
+                if (rd.err != null && !rd.err.isEmpty()) return errorProc(rd.err, sProc);
+                Map<String, String> fileCfg = null;
+                for (Map.Entry<String, Map<String, String>> fs : rd.data.entrySet()) {
+                    if ("CONFIG".equals(fs.getKey().toUpperCase())) {
+                        fileCfg = new LinkedHashMap<String, String>();
+                        if (fs.getValue() != null) {
+                            for (Map.Entry<String, String> kv : fs.getValue().entrySet()) {
+                                fileCfg.put(kv.getKey() == null ? "" : kv.getKey().toUpperCase(), kv.getValue());
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (fileCfg == null) return errorProc("NTJ.VAR.READ senza CONFIG in " + sPath, sProc);
+                if (!fileCfg.containsKey(sVar)) return errorProc("NTJ.VAR.READ chiave " + sVar + " non trovata in " + sPath, sProc);
+                this.dictJobs.get("CONFIG").put(sVar, fileCfg.get(sVar));
+                System.out.println("Letta variabile " + sVar + " da " + sPath);
+            }
+            return "";
+        } catch (Exception e) { return errorProc(String.valueOf(e.getMessage()), sProc); }
+    }
+
+    /** Valida una destinazione statica di salto (messaggio puro o ""). Salta se contiene "$". */
+    public String checkNtjTarget(String sTarget) {
+        String sT = (sTarget == null) ? "" : sTarget.trim();
+        if (sT.isEmpty()) return "NTJ.TARGET mancante o vuoto";
+        if (sT.contains("$")) return "";
+        if ("CONFIG".equals(sT.toUpperCase()) || !this.dictJobs.containsKey(sT.toUpperCase())) return "NTJ.TARGET non trovato: " + sT;
+        return "";
+    }
+
+    /** Validazione strutturale dei comandi interni NTJ.* (Start). Ritorna errore o "". */
+    public String validateNtj() {
+        String sProc = "_ValidateNtj";
+        try {
+            List<String> order = new ArrayList<String>();
+            for (String s : this.dictJobs.keySet()) { if (!"CONFIG".equals(s)) order.add(s); }
+            int depth = 0;
+            for (String sec : order) {
+                Map<String, String> vals = this.dictJobs.get(sec);
+                if (vals == null) continue;
+                String sCmd = vals.get("COMMAND");
+                sCmd = (sCmd == null) ? "" : sCmd.toUpperCase();
+                if ("NTJ.FOR".equals(sCmd)) {
+                    String v = vals.get("NTJ.VAR");
+                    if (v == null || v.trim().isEmpty()) return errorProc("NTJ.VAR mancante in " + sec, sProc);
+                    if (!vals.containsKey("NTJ.VAR.VALUES")) return errorProc("NTJ.VAR.VALUES mancante in " + sec, sProc);
+                    depth++;
+                } else if ("NTJ.NEXT".equals(sCmd)) {
+                    if (depth == 0) return errorProc("NTJ.NEXT senza FOR in " + sec, sProc);
+                    depth--;
+                } else if ("NTJ.GOTO".equals(sCmd)) {
+                    String sErr = checkNtjTarget(vals.get("NTJ.TARGET"));
+                    if (!sErr.isEmpty()) return errorProc(sErr + " in " + sec, sProc);
+                } else if ("NTJ.CASE".equals(sCmd)) {
+                    if (!vals.containsKey("NTJ.VALUE")) return errorProc("NTJ.VALUE mancante in " + sec, sProc);
+                    java.util.Set<String> valSuff = new java.util.TreeSet<String>();
+                    java.util.Set<String> tgtSuff = new java.util.TreeSet<String>();
+                    for (String k : vals.keySet()) {
+                        if (k.startsWith("NTJ.VALUE.") && !"NTJ.VALUE".equals(k)) valSuff.add(k.substring("NTJ.VALUE.".length()));
+                        if (k.startsWith("NTJ.TARGET.") && !"NTJ.TARGET.ELSE".equals(k)) tgtSuff.add(k.substring("NTJ.TARGET.".length()));
+                    }
+                    if (!valSuff.equals(tgtSuff)) return errorProc("NTJ.CASE coppie incomplete in " + sec, sProc);
+                    for (String suf : tgtSuff) {
+                        String sErr = checkNtjTarget(vals.get("NTJ.TARGET." + suf));
+                        if (!sErr.isEmpty()) return errorProc(sErr + " in " + sec, sProc);
+                    }
+                    String sElse = vals.get("NTJ.TARGET.ELSE");
+                    if (sElse != null && !sElse.trim().isEmpty()) {
+                        String sErr = checkNtjTarget(sElse);
+                        if (!sErr.isEmpty()) return errorProc(sErr + " in " + sec, sProc);
+                    }
+                } else if ("NTJ.EXIT".equals(sCmd) || "NTJ.VAR.READ".equals(sCmd)) {
+                } else if (sCmd.startsWith("NTJ.")) {
+                    return errorProc("Comando interno sconosciuto " + sCmd + " in " + sec, sProc);
+                }
+            }
+            if (depth != 0) return errorProc("NTJ.FOR senza NTJ.NEXT", sProc);
+            return "";
+        } catch (Exception e) { return errorProc(String.valueOf(e.getMessage()), sProc); }
+    }
+
+    /** Registra l'esito di un comando interno nella sua sezione (come jobReturn). */
+    public void recordNtj(String sKey, String sType, String sValue) {
+        this.dictJob.put("RETURN.TYPE", sType);
+        this.dictJob.put("RETURN.VALUE", sValue == null ? "" : sValue);
+        addTimestamp(this.dictJob);
+        this.dictJobs.put(sKey, new LinkedHashMap<String, String>(this.dictJob));
+    }
+
+    /** Ricostruisce le variabili di ciclo attive dallo stack (interna vince). */
+    public Map<String, String> rebuildLoopVars(List<Map<String, Object>> loopStack) {
+        Map<String, String> loopVars = new LinkedHashMap<String, String>();
+        for (Map<String, Object> fr : loopStack) {
+            @SuppressWarnings("unchecked")
+            List<String> values = (List<String>) fr.get("VALUES");
+            int idx = ((Number) fr.get("IDX")).intValue();
+            loopVars.put((String) fr.get("VAR"), values.get(idx));
+        }
+        return loopVars;
+    }
+
     public void addTimestamp(Map<String, String> dictTemp) {
         if (dictTemp == null) return;
         dictTemp.put("TS.START", this.tsStart);
@@ -590,16 +784,175 @@ public class acJobsApp {
     public String jobReturn(String sResult, String sValue) { return jobReturn(sResult, sValue, null); }
     public String jobReturn(String sResult) { return jobReturn(sResult, "", null); }
 
-    /** Esegue in sequenza ogni job chiamando cbCommands. Ritorna "" se ok. */
+    /** Esegue le sezioni con program counter (salti/cicli NTJ.*). Ritorna "" se ok. */
     public String run(JobCallback cbCommands) {
         String sResult = "";
-        List<String> keys = new ArrayList<String>(this.dictJobs.keySet());
-        for (String sKey : keys) {
-            if ("CONFIG".equals(sKey)) continue;
+        List<String> order = new ArrayList<String>();
+        for (String s : this.dictJobs.keySet()) { if (!"CONFIG".equals(s)) order.add(s); }
+        Map<String, Integer> index = new LinkedHashMap<String, Integer>();
+        for (int i = 0; i < order.size(); i++) index.put(order.get(i), i);
+        List<Map<String, Object>> loopStack = new ArrayList<Map<String, Object>>();
+        Map<String, String> loopVars = new LinkedHashMap<String, String>();
+        int pc = 0;
+        int nSteps = 0;
+        while (pc >= 0 && pc < order.size()) {
+            nSteps++;
+            if (nSteps > NTJ_MAX_STEPS) {
+                sResult = errorProc("Limite iterazioni superato (possibile loop infinito)", "Run");
+                log(sResult, "");
+                return sResult;
+            }
+            String sKey = order.get(pc);
             System.out.println("Esecuzione Command " + sKey);
-            this.dictJob = new LinkedHashMap<String, String>(this.dictJobs.get(sKey));
+            Map<String, String> rawSec = this.dictJobs.get(sKey);
+            if (rawSec == null) rawSec = new LinkedHashMap<String, String>();
+            if (!loopVars.isEmpty()) {
+                Map<String, String> ctx = new LinkedHashMap<String, String>();
+                Map<String, String> cfg0 = this.dictJobs.get("CONFIG");
+                if (cfg0 != null) ctx.putAll(cfg0);
+                ctx.putAll(loopVars);
+                this.dictJob = expandDict(new LinkedHashMap<String, String>(rawSec), ctx);
+            } else {
+                this.dictJob = new LinkedHashMap<String, String>(rawSec);
+            }
             this.sCommand = this.dictJob.containsKey("COMMAND") ? this.dictJob.get("COMMAND") : "";
             if (this.sCommand == null) this.sCommand = "";
+            String sCmdU = this.sCommand.toUpperCase();
+
+            if ("NTJ.EXIT".equals(sCmdU)) {
+                String sMsg = this.dictJob.containsKey("PARAM.VALUE") ? this.dictJob.get("PARAM.VALUE") : "";
+                recordNtj(sKey, "S", sMsg == null ? "" : sMsg);
+                log1("Eseguito comando interno: NTJ.EXIT, Sezione: " + sKey + ", TS: " + timestamp());
+                loopStack.clear();
+                loopVars.clear();
+                sResult = "";
+                break;
+            }
+            if ("NTJ.GOTO".equals(sCmdU)) {
+                String sRawTgt = this.dictJob.containsKey("NTJ.TARGET") ? this.dictJob.get("NTJ.TARGET") : "";
+                String sTgt = (sRawTgt == null ? "" : sRawTgt.trim().toUpperCase());
+                if (sTgt.isEmpty() || !index.containsKey(sTgt)) {
+                    sResult = errorProc("NTJ.TARGET non trovato: " + (sRawTgt == null ? "" : sRawTgt), "Run");
+                    recordNtj(sKey, "E", sResult);
+                    log(sResult, "");
+                    break;
+                }
+                recordNtj(sKey, "S", sTgt);
+                log1("Eseguito comando interno: NTJ.GOTO " + sTgt + ", Sezione: " + sKey + ", TS: " + timestamp());
+                loopStack.clear();
+                loopVars.clear();
+                pc = index.get(sTgt);
+                continue;
+            }
+            if ("NTJ.FOR".equals(sCmdU)) {
+                String sVar = this.dictJob.containsKey("NTJ.VAR") ? this.dictJob.get("NTJ.VAR") : "";
+                sVar = (sVar == null ? "" : sVar.trim().toUpperCase());
+                String sVals = this.dictJob.containsKey("NTJ.VAR.VALUES") ? this.dictJob.get("NTJ.VAR.VALUES") : "";
+                List<String> values = new ArrayList<String>();
+                if (sVals != null) {
+                    for (String v : sVals.split(",")) { if (!v.trim().isEmpty()) values.add(v.trim()); }
+                }
+                recordNtj(sKey, "S", sVar + " in " + values.size() + " valori");
+                log1("Eseguito comando interno: NTJ.FOR " + sVar + ", Sezione: " + sKey + ", TS: " + timestamp());
+                if (values.isEmpty()) {
+                    int depth = 0;
+                    int j = pc + 1;
+                    while (j < order.size()) {
+                        Map<String, String> sj = this.dictJobs.get(order.get(j));
+                        String c = (sj != null && sj.get("COMMAND") != null) ? sj.get("COMMAND").toUpperCase() : "";
+                        if ("NTJ.FOR".equals(c)) depth++;
+                        else if ("NTJ.NEXT".equals(c)) { if (depth == 0) break; depth--; }
+                        j++;
+                    }
+                    pc = j + 1;
+                    continue;
+                }
+                Map<String, Object> fr = new LinkedHashMap<String, Object>();
+                fr.put("VAR", sVar);
+                fr.put("VALUES", values);
+                fr.put("IDX", 0);
+                fr.put("FOR_PC", pc);
+                loopStack.add(fr);
+                loopVars = rebuildLoopVars(loopStack);
+                pc++;
+                continue;
+            }
+            if ("NTJ.NEXT".equals(sCmdU)) {
+                if (loopStack.isEmpty()) {
+                    sResult = errorProc("NTJ.NEXT senza FOR", "Run");
+                    recordNtj(sKey, "E", sResult);
+                    log(sResult, "");
+                    break;
+                }
+                Map<String, Object> fr = loopStack.get(loopStack.size() - 1);
+                @SuppressWarnings("unchecked")
+                List<String> values = (List<String>) fr.get("VALUES");
+                fr.put("IDX", ((Number) fr.get("IDX")).intValue() + 1);
+                int idx = ((Number) fr.get("IDX")).intValue();
+                recordNtj(sKey, "S", "Ciclo " + fr.get("VAR") + ": " + idx + "/" + values.size());
+                log1("Eseguito comando interno: NTJ.NEXT, Sezione: " + sKey + ", TS: " + timestamp());
+                if (idx < values.size()) {
+                    loopVars = rebuildLoopVars(loopStack);
+                    pc = ((Number) fr.get("FOR_PC")).intValue() + 1;
+                } else {
+                    loopStack.remove(loopStack.size() - 1);
+                    loopVars = rebuildLoopVars(loopStack);
+                    pc++;
+                }
+                continue;
+            }
+            if ("NTJ.CASE".equals(sCmdU)) {
+                String sDisc = this.dictJob.containsKey("NTJ.VALUE") ? this.dictJob.get("NTJ.VALUE") : "";
+                if (sDisc == null) sDisc = "";
+                String sDest = "";
+                for (String k : this.dictJob.keySet()) {
+                    if (k.startsWith("NTJ.VALUE.") && !"NTJ.VALUE".equals(k)) {
+                        String v = this.dictJob.get(k);
+                        if (sDisc.equals(v == null ? "" : v)) {
+                            String t = this.dictJob.get("NTJ.TARGET." + k.substring("NTJ.VALUE.".length()));
+                            sDest = (t == null ? "" : t.trim());
+                            break;
+                        }
+                    }
+                }
+                if (sDest.isEmpty()) {
+                    String t = this.dictJob.get("NTJ.TARGET.ELSE");
+                    sDest = (t == null ? "" : t.trim());
+                }
+                if (!sDest.isEmpty()) {
+                    String sDu = sDest.toUpperCase();
+                    if (!index.containsKey(sDu)) {
+                        sResult = errorProc("NTJ.TARGET non trovato: " + sDest, "Run");
+                        recordNtj(sKey, "E", sResult);
+                        log(sResult, "");
+                        break;
+                    }
+                    recordNtj(sKey, "S", "-> " + sDu);
+                    log1("Eseguito comando interno: NTJ.CASE -> " + sDu + ", Sezione: " + sKey + ", TS: " + timestamp());
+                    loopStack.clear();
+                    loopVars.clear();
+                    pc = index.get(sDu);
+                    continue;
+                }
+                recordNtj(sKey, "S", "(next)");
+                log1("Eseguito comando interno: NTJ.CASE (next), Sezione: " + sKey + ", TS: " + timestamp());
+                pc++;
+                continue;
+            }
+            if ("NTJ.VAR.READ".equals(sCmdU)) {
+                String f = this.dictJob.get("NTJ.VAR.READ");
+                recordNtj(sKey, "S", f == null ? "" : f);
+                log1("Eseguito comando interno: NTJ.VAR.READ, Sezione: " + sKey + ", TS: " + timestamp());
+                pc++;
+                continue;
+            }
+            if (sCmdU.startsWith("NTJ.")) {
+                sResult = errorProc("Comando interno sconosciuto: " + this.sCommand, "Run");
+                recordNtj(sKey, "E", sResult);
+                log(sResult, "");
+                break;
+            }
+
             if (this.sCommand.isEmpty()) {
                 sResult = "COMMAND non trovato in " + sKey;
                 log(sResult, "");
@@ -607,10 +960,16 @@ public class acJobsApp {
                 log1("Eseguo il comando: " + this.sCommand + ", Sezione : " + sKey + ", TS: " + timestamp() + ", Risultato: " + sResult);
                 sResult = cbCommands.handle(this.dictJob);
                 if (sResult == null) sResult = "";
-                this.dictJobs.put(sKey, new LinkedHashMap<String, String>(this.dictJob));
+                Map<String, String> stored = this.dictJobs.get(sKey);
+                if (stored != null) {
+                    for (Map.Entry<String, String> e : this.dictJob.entrySet()) {
+                        if (!stored.containsKey(e.getKey())) stored.put(e.getKey(), e.getValue());
+                    }
+                }
                 log1("Eseguito il comando: " + this.sCommand + ", Sezione : " + sKey + ", TS: " + timestamp() + ", Risultato: " + sResult);
             }
             if (!sResult.isEmpty() && this.bErrExit) break;
+            pc++;
         }
         return sResult;
     }

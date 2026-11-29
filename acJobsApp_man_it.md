@@ -51,12 +51,12 @@ BASE_DIR=C:\dati
 
 [JOB1]
 COMMAND=STAMPA
-FILE.IN=$BASE_DIR\input.csv
+FILE.IN=${BASE_DIR}\input.csv
 PARAM.SALUTO=Ciao
 
 [JOB2]
 COMMAND=ELABORA
-FILE.IN=$BASE_DIR\input.csv
+FILE.IN=${BASE_DIR}\input.csv
 FILE.OUT.risultato=output.csv
 PARAM.OPZIONE=veloce
 ```
@@ -69,7 +69,7 @@ PARAM.OPZIONE=veloce
 | `NAME` | Nome applicazione (obbligatorio, non vuoto) |
 | `EXIT` | `TRUE` = fermati al primo job in errore; altro valore = continua con gli altri job |
 | `LOG` | Nome del file di log. Se manca, `<nome_programma>.log` |
-| altre chiavi | Variabili `$NOME` liberamente definibili (vedi §4) |
+| altre chiavi | Variabili `${NOME}` liberamente definibili (vedi §4) |
 
 ### 3.2 Sezioni job (`[JOB1]`, `[FATTURE]`, … — nome libero)
 
@@ -84,25 +84,25 @@ Chiavi **riservate** (non usarle in ingresso, le scrive il sistema): `TS.START`,
 
 Note: sezioni e chiavi vengono convertite in **MAIUSCOLO** in lettura; i valori restano invariati. Le variabili d'ambiente `NTJ_USER` e `NTJ_USERG` (separate da virgola) sono disponibili come `jData.sUser` / `jData.asUsg`.
 
-## 4. Le variabili `$NOME` (espansione)
+## 4. Le variabili `${NOME}` (espansione)
 
-Definisci una variabile in `[CONFIG]` e usala con `$NOME` in qualunque job:
+Definisci una variabile in `[CONFIG]` e usala con `${NOME}` in qualunque job:
 
 ```ini
 [CONFIG]
 BASE_DIR=C:\dati
-FILE_COMUNE=$BASE_DIR\comune.csv
+FILE_COMUNE=${BASE_DIR}\comune.csv
 ```
 
-- `$BASE_DIR` → valore della chiave `BASE_DIR` di `[CONFIG]` (maiuscole/minuscole indifferenti: `$base_dir` = `$BASE_DIR`).
-- Se la variabile **non esiste** in `[CONFIG]`, resta scritta così com'è (`$INESISTENTE` non dà errore, ma se è un `FILE.*` fallirà la verifica "file non presente").
-- Le variabili di `[CONFIG]` possono richiamarsi tra loro fino a **2 livelli** (es. `A=$B`, `B=$C` si risolve).
-- I riferimenti a chiavi della **stessa sezione job** non vengono espansi: solo `[CONFIG]` alimenta `$NOME`. Le sezioni job hanno un solo passaggio di espansione.
+- `${BASE_DIR}` → valore della chiave `BASE_DIR` di `[CONFIG]` (maiuscole/minuscole indifferenti: `${base_dir}` = `${BASE_DIR}`).
+- Se la variabile **non esiste** in `[CONFIG]`, resta scritta così com'è (`${INESISTENTE}` non dà errore, ma se è un `FILE.*` fallirà la verifica "file non presente").
+- Le variabili di `[CONFIG]` possono richiamarsi tra loro fino a **2 livelli** (es. `A=${B}`, `B=${C}` si risolve).
+- I riferimenti a chiavi della **stessa sezione job** non vengono espansi: solo `[CONFIG]` alimenta `${NOME}`. Le sezioni job hanno un solo passaggio di espansione.
 
 Variabili speciali:
 
-- `$ENV.NOME` → variabile d'ambiente `NOME` (stringa vuota se manca). Es. `$ENV.HOME`.
-- `$SYS.NOME` → `OS` (WINDOWS/LINUX), `OS2`, `USER`, `COMPUTER`, `CD` (cartella corrente), `TEMP`, `YYYYMMDD`, `NOW`. Nome sconosciuto → `NOTFOUND`.
+- `${ENV.NOME}` → variabile d'ambiente `NOME` (stringa vuota se manca). Es. `${ENV.HOME}`.
+- `${SYS.NOME}` → `OS` (WINDOWS/LINUX), `OS2`, `USER`, `COMPUTER`, `CD` (cartella corrente), `TEMP`, `YYYYMMDD`, `NOW`. Nome sconosciuto → `NOTFOUND`.
 
 Sequenze di escape con `%` (elaborate per prime):
 
@@ -215,7 +215,7 @@ if __name__ == "__main__":
 | `Sezione CONFIG non trovata` | Manca `[CONFIG]` nel file `.ini` |
 | `Usate chiavi riservate …` | Hai usato `RETURN.*` o `TS.*` in ingresso: toglile |
 | `Type INI non NTJOBSAPP` / `NAME APP non precisato` | `TYPE` deve iniziare con `NTJOBS.APP.`; `NAME` non vuoto |
-| `File richiesto non presente …` | Un `FILE.*` (non `FILE.OUT.*`) non è nella cartella di lancio — ricorda: si verifica il solo nome file, e `$VARIABILI` devono essere definite in `[CONFIG]` |
+| `File richiesto non presente …` | Un `FILE.*` (non `FILE.OUT.*`) non è nella cartella di lancio — ricorda: si verifica il solo nome file, e le variabili `${...}` devono essere definite in `[CONFIG]` |
 | Exit code 1 / 2 | 1 = errore in `Start` (ini/log/config); 2 = errore in uno o più job (vedi `RETURN.TYPE=E` nel `.end`) |
 | `sID non valido …` / `Script non esistente …` (`Exec`) | `sID` solo lettere/numeri/`_`/`-`; `sScript` deve esistere |
 | `ExecReturn` ritorna sempre `{}` | Il figlio non ha ancora scritto il `.end`: richiama con nuovo timeout; verifica che il figlio sia partito e che `TYPE`/`NAME` in `dictConfig` siano validi (vedi `.log` del figlio) |
@@ -235,3 +235,52 @@ Gli esempi `test_acJobsApp.*` usano il file condiviso `test_acJobsApp.ini` (non 
 In tutti i casi è sufficiente **includere `acJobsApp`** nel progetto e usare il **template di utilizzo**: `Start → Run → End` con la tua funzione di callback che registra ogni esito (`Return`/`jobReturn`/`JobReturn`).
 
 `aiSys.py` è fornito come **libreria di supporto** con piccole funzioni di utilità di un **altro progetto**; alcune di queste funzioni sono **inglobate (copiate) anche in `acJobsApp.py`**, così la versione Python resta un file unico senza dipendenze esterne. I manuali `aiSys_man_it.md` / `aiSys_man_en.md` descrivono l'uso di `aiSys` come libreria a sé.
+
+## 12. Comandi interni NTJ.* (controllo di flusso)
+
+I `COMMAND` che iniziano per `NTJ.` **non** arrivano alla tua `cbCommands`: li esegue direttamente la classe in `Run()`, che usa un program counter (non un semplice ciclo) per supportare salti e cicli. Registrano da soli `RETURN.TYPE/VALUE` + timestamp nel `.end`. Disponibili identici nelle 3 versioni Python, Java e VBA (vedi §11).
+
+| COMMAND | Parametri | Effetto |
+|---|---|---|
+| `NTJ.EXIT` | `PARAM.VALUE` facoltativo (messaggio finale) | Termina subito la sequenza con successo (`""`); le sezioni dopo non girano |
+| `NTJ.GOTO` | `NTJ.TARGET=SEZIONE` | Salta alla sezione (confronto maiuscole); se manca = errore ed esce dallo script |
+| `NTJ.FOR` … `NTJ.NEXT` | `NTJ.VAR=NOME`, `NTJ.VAR.VALUES=a,b,c` | Ripete il corpo fino a `NTJ.NEXT` per ogni valore (cicli nidificabili); a ogni iterazione `${NOME}` vale il valore corrente (riespanso a runtime) |
+| `NTJ.CASE` | `NTJ.VALUE`=discriminante, coppie `NTJ.VALUE.A1`/`NTJ.TARGET.A1`…, `NTJ.TARGET.ELSE` facoltativo | Salta al primo caso uguale (confronto esatto); se nessuno corrisponde va a `ELSE`, o alla sezione successiva se `ELSE` manca |
+| `NTJ.VAR.READ` | `NTJ.VAR=NOME`, `NTJ.VAR.READ=file.ini` | Legge `NOME` dalla `[CONFIG]` del file e lo mette in CONFIG (risolto in `Start`, così `${NOME}` funziona nelle sezioni dopo) |
+| Include | `NTJ.INCLUDE.XX=file.ini` in `[CONFIG]` (`XX` = id univoca) | Prima dell'esecuzione accoda le sezioni dei file indicati: nomi sezione univoci (altrimenti errore), `CONFIG` fusa solo con chiavi nuove, un solo livello (niente ricorsione) |
+
+Esempio (da `test_acJobsApp.ini`, usato dai 3 test con verifiche automatiche nel `.end`):
+
+```ini
+[JOB_LOOP]
+COMMAND=NTJ.FOR
+NTJ.VAR=I
+NTJ.VAR.VALUES=1,2
+
+[JOB_ECHO]
+COMMAND=cmd.exe /c echo loop-${I} & exit 0
+
+[JOB_NEXT]
+COMMAND=NTJ.NEXT
+
+[JOB_CASE]
+COMMAND=NTJ.CASE
+NTJ.VALUE=go
+NTJ.VALUE.A1=stop
+NTJ.TARGET.A1=JOB_SKIP
+NTJ.VALUE.A2=go
+NTJ.TARGET.A2=JOB_HIT
+NTJ.TARGET.ELSE=JOB_END
+
+[JOB_GOTO]
+COMMAND=NTJ.GOTO
+NTJ.TARGET=JOB_END
+
+[JOB_END]
+COMMAND=NTJ.EXIT
+PARAM.VALUE=fine-test-ntj
+```
+
+Flusso: `JOB_ECHO` gira 2 volte (`${I}=1`, poi `2`); `JOB_CASE` salta a `JOB_HIT`; `JOB_GOTO` salta `JOB_NEVER`; `JOB_END` chiude con messaggio `fine-test-ntj` (verificabile in `RETURN.VALUE`).
+
+Errori strutturali rilevati già in `Start()` (script non eseguito): FOR senza NEXT, NEXT orfano, CASE senza `NTJ.VALUE` o con coppie incomplete, GOTO/CASE verso sezioni inesistenti (salta il controllo se la destinazione contiene `$`), include con file mancante/non-`.ini`, sezioni duplicate o `CONFIG` ridefinita, VAR.READ con file/chiave mancanti. Salvaguardia runtime: max 100000 esecuzioni di sezione (anti loop infinito).

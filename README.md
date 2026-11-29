@@ -1,47 +1,53 @@
 # ntJobsApp — README
 
-> User guide index / Indice delle guide utente.
+> Framework per creare applicazioni batch eseguite da riga di comando.
+> Framework for building command-line batch applications.
 
 **English version below — scroll down.**
 
 ---
 
-## Italiano — Cos'è una ntJobsApp e a cosa serve
+## Italiano
 
-Una **ntJobsApp** è una **micro-applicazione batch** guidata da un file `.ini`.
+### Cos'è una ntJobsApp
 
-- **Ingresso:** un file `.ini` passato come parametro sulla riga di comando, es. `mia_app.py lavoro.ini`
-- **Uscita:** un file `.end` con lo **stesso nome** del file `.ini` (es. `lavoro.end`), in formato `.ini`, con i risultati di ogni job + un **codice di uscita**:
-  - `0` = tutto OK
-  - `1` = errore prima dell'esecuzione dei job (file `.ini` illeggibile / non valido)
-  - `2` = uno o più job terminati con errore
+Una **ntJobsApp** è un'applicazione batch che si lancia da **riga di comando** con un solo parametro: un file `.ini`.
 
-A orchestrare tutto c'è la classe **`acJobsApp`** (file `acJobsApp.py`, file unico senza dipendenze esterne), usata tramite l'istanza globale **`jData`**. Lo schema di ogni app è sempre lo stesso:
+```
+mia_app.py lavoro.ini   →   lavoro.end (+ codice di uscita 0/1/2)
+```
 
-1. `jData.Start()` — legge e valida il file `.ini`
-2. `jData.Run(cbCommands)` — esegue in sequenza ogni sezione-job chiamando la tua funzione `cbCommands`
-3. `jData.End(sResult)` — scrive il file `.end`, scrive nel log, imposta il codice di uscita
+Il file `.ini` non è una semplice configurazione: è lo **script di un microlinguaggio**. Ogni sezione (tranne `[CONFIG]`) è un **job** con un `COMMAND=` più parametri `PARAM.*` e file `FILE.*`; la sezione `[CONFIG]` porta impostazioni globali (`TYPE`, `NAME`, `EXIT`, `LOG`), **variabili `$NOME`** riusabili nei job e comandi interni di flusso **`NTJ.*`** (`NTJ.FOR`/`NTJ.NEXT`, `NTJ.CASE`, `NTJ.GOTO`, `NTJ.EXIT`, …). Alla fine l'app restituisce un file **`.end`** (stesso nome, formato `.ini`) con l'esito di ogni job (`RETURN.TYPE`, `RETURN.VALUE`, `RETURN.FILE.*`, `TS.START/TS.END`) e un codice di uscita: `0` = tutto OK, `1` = errore prima dei job, `2` = errore in uno o più job.
 
-Ogni sezione del file `.ini` (tranne `[CONFIG]`) è un **job**: contiene un `COMMAND=` + parametri `PARAM.*` / file `FILE.*`. La tua funzione `cbCommands` riceve il dizionario del job, fa il lavoro, e chiama `jData.Return(...)` per registrare esito, messaggio e file restituiti (`RETURN.TYPE`, `RETURN.VALUE`, `RETURN.FILE.*`, `TS.START/TS.END`).
+A eseguire lo script c'è la classe **`acJobsApp`**, usata tramite l'istanza **`jData`**. Ogni app segue sempre lo stesso template:
 
-La sezione `[CONFIG]` contiene le impostazioni globali (`TYPE`, `NAME`, `EXIT`, `LOG`) e le **variabili `$NOME`** riutilizzabili in tutti i job (es. `FILE.IN=$BASE_DIR\input.csv`).
+1. `jData.Start()` — legge e valida lo script `.ini` (include, variabili, controlli)
+2. `jData.Run(cbCommands)` — esegue ogni sezione chiamando la tua funzione `cbCommands`
+3. `jData.End(sResult)` — scrive il `.end`, il log, imposta l'exit code
 
-**Non devi conoscere i dettagli interni:** ti basta scrivere il file `.ini` e la funzione `cbCommands`.
+La tua parte è solo: scrivere lo script `.ini` + la funzione `cbCommands`, che per ogni job fa il lavoro e chiama `jData.Return(...)` per registrarne l'esito.
 
-### Le 3 versioni del framework
+### Le 3 versioni del framework e i test
 
-Il framework ntJobsApp è fornito in **3 linguaggi**: **Python** (versione principale e più testata, `acJobsApp.py`), **Java** (`acJobsApp.java`, esempio in `test_acJobsApp.java`) e **VBA per Access** (`acJobsApp.cls`, esempio in `test_acJobsApp.bas`). Gli esempi usano il file condiviso `test_acJobsApp.ini` (per Python vedi `test_acJobsApp.py`). Le tre versioni hanno stesso scopo e stessa struttura: è sufficiente **includere `acJobsApp`** nel tuo progetto e usare il template di utilizzo (`Start → Run → End`, vedi esempio sotto e i manuali).
+Il framework è fornito in **3 linguaggi** con stesso scopo e struttura: **Python** (versione principale e più testata, `acJobsApp.py`, file unico senza dipendenze), **Java** (`acJobsApp.java`) e **VBA per Access** (`acJobsApp.cls`). Basta **includere `acJobsApp`** nel progetto e usare il template sopra.
 
-`aiSys.py` è fornito come libreria di supporto con piccole funzioni di utilità di un altro progetto; alcune di queste funzioni sono **inglobate (copiate) anche in `acJobsApp.py`**, così il file resta unico e senza dipendenze esterne.
+Per vedere come si usa nella pratica, guarda i **test di esempio** (usano il file condiviso `test_acJobsApp.ini`, con anche job `NTJ.*` e verifiche automatiche):
+- `test_acJobsApp.py` (Python), `test_acJobsApp.java` (Java), `test_acJobsApp.bas` (VBA/Access).
 
-### Dove andare adesso (manuali utente)
+### Manuale d'uso
 
 | File | Contenuto |
 |---|---|
-| [acJobsApp_man_it.md](acJobsApp_man_it.md) | Manuale d'uso italiano di `acJobsApp`: file `.ini`/`.end`, ciclo di vita, variabili `$`, esempi |
+| [acJobsApp_man_it.md](acJobsApp_man_it.md) | Manuale d'uso italiano: `.ini`/`.end`, ciclo di vita, variabili `$`, comandi `NTJ.*`, esempi |
 | [acJobsApp_man_en.md](acJobsApp_man_en.md) | Same user manual in English |
-| [aiSys_man_it.md](aiSys_man_it.md) | Manuale d'uso italiano di `aiSys`: timestamp, `Expand`, file CSV/INI, stringhe, log |
+| [aiSys_man_it.md](aiSys_man_it.md) | Manuale d'uso di `aiSys`: timestamp, `Expand`, file CSV/INI, stringhe, log |
 | [aiSys_man_en.md](aiSys_man_en.md) | Same `aiSys` user manual in English |
+
+`aiSys.py` è una libreria di supporto con piccole funzioni di utilità di un altro progetto; alcune sono **inglobate (copiate) anche in `acJobsApp.py`**, che resta così un file unico senza dipendenze.
+
+### Integrazione con ntJobsOS
+
+Le ntJobsApp si integrano con l'orchestratore **[ntJobsOS](https://github.com/ntgcorp/ntJobsOS)**: permette a **utenti conosciuti** di **eseguire da remoto** le ntJobsApp e di riceverne il ritorno via **share cloud** ed **email** (file `.end`, log ed eventuali file restituiti).
 
 ### Esempio minimo (30 secondi)
 
@@ -81,42 +87,47 @@ Esegui: `python demo_app.py lavoro.ini` → produce `lavoro.end` + `demo.log`, e
 
 ---
 
-## English — What is an ntJobsApp and what is it for
+## English
 
-An **ntJobsApp** is a **batch micro-application** driven by an `.ini` file.
+### What is an ntJobsApp
 
-- **Input:** an `.ini` file passed as a command-line parameter, e.g. `my_app.py work.ini`
-- **Output:** an `.end` file with the **same name** as the `.ini` file (e.g. `work.end`), in `.ini` format, with per-job results + an **exit code**:
-  - `0` = all OK
-  - `1` = error before job execution (unreadable / invalid `.ini` file)
-  - `2` = one or more jobs ended with an error
+An **ntJobsApp** is a batch application run from the **command line** with a single parameter: an `.ini` file.
 
-Everything is orchestrated by the **`acJobsApp`** class (single self-contained `acJobsApp.py` file), used through the global instance **`jData`**. Every app follows the same pattern:
+```
+my_app.py work.ini   →   work.end (+ exit code 0/1/2)
+```
 
-1. `jData.Start()` — reads and validates the `.ini` file
-2. `jData.Run(cbCommands)` — runs each job section in sequence by calling your `cbCommands` function
-3. `jData.End(sResult)` — writes the `.end` file, writes the log, sets the exit code
+The `.ini` file is not just configuration: it is the **script of a micro-language**. Each section (except `[CONFIG]`) is a **job** with a `COMMAND=` plus `PARAM.*` parameters and `FILE.*` files; the `[CONFIG]` section holds global settings (`TYPE`, `NAME`, `EXIT`, `LOG`), reusable **`$NAME` variables** and flow-control **`NTJ.*`** commands (`NTJ.FOR`/`NTJ.NEXT`, `NTJ.CASE`, `NTJ.GOTO`, `NTJ.EXIT`, …). At the end the app returns an **`.end`** file (same name, `.ini` format) with each job's outcome (`RETURN.TYPE`, `RETURN.VALUE`, `RETURN.FILE.*`, `TS.START/TS.END`) plus an exit code: `0` = all OK, `1` = error before the jobs, `2` = error in one or more jobs.
 
-Each section of the `.ini` file (except `[CONFIG]`) is a **job**: it holds a `COMMAND=` plus `PARAM.*` parameters / `FILE.*` files. Your `cbCommands` function receives the job dictionary, does the work, and calls `jData.Return(...)` to record outcome, message and returned files (`RETURN.TYPE`, `RETURN.VALUE`, `RETURN.FILE.*`, `TS.START/TS.END`).
+The script is executed by the **`acJobsApp`** class through the **`jData`** instance. Every app follows the same template:
 
-The `[CONFIG]` section holds global settings (`TYPE`, `NAME`, `EXIT`, `LOG`) and reusable **`$NAME` variables** usable in every job (e.g. `FILE.IN=$BASE_DIR\input.csv`).
+1. `jData.Start()` — reads and validates the `.ini` script (includes, variables, checks)
+2. `jData.Run(cbCommands)` — runs each section by calling your `cbCommands` function
+3. `jData.End(sResult)` — writes the `.end` file, the log, sets the exit code
 
-**You don't need to know the internals:** just write the `.ini` file and the `cbCommands` function.
+Your part is only: writing the `.ini` script + the `cbCommands` function, which does each job's work and calls `jData.Return(...)` to record its outcome.
 
-### The 3 language versions
+### The 3 framework versions and the tests
 
-The ntJobsApp framework ships in **3 languages**: **Python** (main and most tested version, `acJobsApp.py`), **Java** (`acJobsApp.java`, example in `test_acJobsApp.java`) and **VBA for Access** (`acJobsApp.cls`, example in `test_acJobsApp.bas`). The examples share `test_acJobsApp.ini` (for Python see `test_acJobsApp.py`). All three share the same purpose and structure: just **include `acJobsApp`** in your project and follow the usage template (`Start → Run → End`, see example above and the manuals).
+The framework ships in **3 languages** with the same purpose and structure: **Python** (main and most tested version, `acJobsApp.py`, single dependency-free file), **Java** (`acJobsApp.java`) and **VBA for Access** (`acJobsApp.cls`). Just **include `acJobsApp`** in your project and follow the template above.
 
-`aiSys.py` ships as a support library with small utility functions from another project; some of those functions are also **embedded (copied) into `acJobsApp.py`**, so the file stays single and dependency-free.
+To see it in practice, look at the **sample tests** (they share `test_acJobsApp.ini`, including `NTJ.*` jobs with automatic checks):
+- `test_acJobsApp.py` (Python), `test_acJobsApp.java` (Java), `test_acJobsApp.bas` (VBA/Access).
 
-### Where to go next (user manuals)
+### User manual
 
 | File | Contents |
 |---|---|
 | [acJobsApp_man_it.md](acJobsApp_man_it.md) | Manuale d'uso italiano di `acJobsApp` |
-| [acJobsApp_man_en.md](acJobsApp_man_en.md) | English user manual for `acJobsApp`: `.ini`/`.end` files, lifecycle, `$` variables, examples |
+| [acJobsApp_man_en.md](acJobsApp_man_en.md) | English user manual: `.ini`/`.end` files, lifecycle, `$` variables, `NTJ.*` commands, examples |
 | [aiSys_man_it.md](aiSys_man_it.md) | Manuale d'uso italiano di `aiSys` |
 | [aiSys_man_en.md](aiSys_man_en.md) | English user manual for `aiSys`: timestamps, `Expand`, CSV/INI files, strings, logging |
+
+`aiSys.py` is a support library with small utility functions from another project; some are **embedded (copied) into `acJobsApp.py`**, which stays a single dependency-free file.
+
+### Integration with ntJobsOS
+
+ntJobsApps integrate with the **[ntJobsOS](https://github.com/ntgcorp/ntJobsOS)** orchestrator: it lets **known users** **run ntJobsApps remotely** and get the results back via **cloud share** and **email** (`.end` file, log and any returned files).
 
 ### Minimal example (30 seconds)
 
